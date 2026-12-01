@@ -139,34 +139,38 @@ pw-flake analyze ./test-results/report.json --max-flaky-rate 2
 ```text
 pw-flake --help
 pw-flake --version
-pw-flake analyze <report-path|-> [options]
+pw-flake analyze <report-path|-> [options]   # "analyze" is also the default command: pw-flake <report-path>
 pw-flake serve <report-path> [--port <port>] [options]
 ```
 
-Pass `-` as `<report-path>` in `analyze` to read the Playwright JSON report from `stdin`. `serve` binds strictly to `127.0.0.1` (default port `4173`) and watches the report file for changes via Server-Sent Events (`/events`).
+Pass `-` as `<report-path>` in `analyze` to read the Playwright JSON report from `stdin`. Configuration can also be placed in `.pwflakerc.json` or `pw-flake.config.json` (or passed via `--config <path>`), with CLI flags overriding config values. `serve` binds strictly to `127.0.0.1` (default port `4173`) and watches the report file for changes via Server-Sent Events (`/events`).
 
 ### Options for `analyze`
 
-| Flag                           | Default       | Description                                                                         |
-| ------------------------------ | ------------- | ----------------------------------------------------------------------------------- |
-| `-f, --format <format>`        | `terminal`    | Output format: `terminal`, `json`, `markdown`, or `html`                            |
-| `-o, --output <path>`          | `stdout`      | Write formatted report to a file instead of `stdout`                                |
-| `--overwrite`                  | `false`       | Allow replacing an existing `--output` file (never overwrites input)                |
-| `--max-flaky-rate <percent>`   | _unset_       | Quality gate: fail with exit code `2` if flaky rate (`0`–`100`) exceeds threshold   |
-| `--max-flaky-count <count>`    | _unset_       | Quality gate: fail with exit code `2` if flaky test count exceeds integer           |
-| `--max-failure-rate <percent>` | _unset_       | Quality gate: fail with exit code `2` if failure rate (`0`–`100`) exceeds threshold |
-| `--max-failed-count <count>`   | _unset_       | Quality gate: fail with exit code `2` if failed test count exceeds integer          |
-| `--fail-on-interrupted`        | `false`       | Quality gate: fail with exit code `2` if any test was interrupted or unexecuted     |
-| `--fail-on-inconclusive`       | `false`       | Quality gate: fail with exit code `2` if any test could not be classified           |
-| `--slow-limit <count>`         | `5`           | Maximum number of slowest executed tests to include (`0`–`1000`)                    |
-| `--slow-threshold <ms>`        | `0`           | Highlight slow tests whose total duration meets or exceeds threshold (ms)           |
-| `--max-display <count>`        | `50`          | Maximum items per section in terminal/markdown output (`0` = unlimited)             |
-| `--max-input-mb <mb>`          | `50`          | Maximum allowed input JSON size in MB (`0.001`–`512`)                               |
-| `--project <name>`             | _all_         | Filter analysis to specific Playwright project(s) (repeatable)                      |
-| `--tag <tag>`                  | _all_         | Filter analysis to tests matching specific tag(s) (repeatable)                      |
-| `--no-redact`                  | `redact=true` | Disable conservative redaction of sensitive tokens in error summaries               |
-| `--no-color`                   | auto          | Disable ANSI color output (also honors `NO_COLOR` and non-TTY streams)              |
-| `-q, --quiet`                  | `false`       | Suppress header, footer, and status messages                                        |
+| Flag                            | Default       | Description                                                                             |
+| ------------------------------- | ------------- | --------------------------------------------------------------------------------------- |
+| `-c, --config <path>`           | _auto_        | Load `.pwflakerc.json` / `pw-flake.config.json`                                         |
+| `-f, --format <format>`         | `terminal`    | Output format: `terminal`, `json`, `markdown`, `html`, or `github-annotations`          |
+| `-o, --output <path>`           | `stdout`      | Write formatted report to a file instead of `stdout`                                    |
+| `--overwrite`                   | `false`       | Allow replacing an existing `--output` file (never overwrites input)                    |
+| `-b, --baseline <path>`         | _unset_       | Compare against a baseline `pw-flake` report, Playwright JSON, or quarantine file       |
+| `--max-flaky-rate <percent>`    | _unset_       | Quality gate: fail with exit code `2` if flaky rate (`0`–`100`) exceeds threshold       |
+| `--max-flaky-count <count>`     | _unset_       | Quality gate: fail with exit code `2` if flaky test count exceeds integer               |
+| `--max-new-flaky-count <count>` | _unset_       | Quality gate: fail with exit code `2` if new flaky tests vs `--baseline` exceed integer |
+| `--max-new-flaky-rate <pct>`    | _unset_       | Quality gate: fail with exit code `2` if new flaky rate vs `--baseline` exceeds limit   |
+| `--max-failure-rate <percent>`  | _unset_       | Quality gate: fail with exit code `2` if failure rate (`0`–`100`) exceeds threshold     |
+| `--max-failed-count <count>`    | _unset_       | Quality gate: fail with exit code `2` if failed test count exceeds integer              |
+| `--fail-on-interrupted`         | `false`       | Quality gate: fail with exit code `2` if any test was interrupted or unexecuted         |
+| `--fail-on-inconclusive`        | `false`       | Quality gate: fail with exit code `2` if any test could not be classified               |
+| `--slow-limit <count>`          | `5`           | Maximum number of slowest executed tests to include (`0`–`1000`)                        |
+| `--slow-threshold <ms>`         | `0`           | Highlight slow tests whose total duration meets or exceeds threshold (ms)               |
+| `--max-display <count>`         | `50`          | Maximum items per section in terminal/markdown output (`0` = unlimited)                 |
+| `--max-input-mb <mb>`           | `50`          | Maximum allowed input JSON size in MB (`0.001`–`512`)                                   |
+| `--project <name>`              | _all_         | Filter analysis to specific Playwright project(s) (repeatable)                          |
+| `--tag <tag>`                   | _all_         | Filter analysis to tests matching specific tag(s) (repeatable)                          |
+| `--no-redact`                   | `redact=true` | Disable conservative redaction of sensitive tokens in error summaries                   |
+| `--no-color`                    | auto          | Disable ANSI color output (also honors `NO_COLOR` and non-TTY streams)                  |
+| `-q, --quiet`                   | `false`       | Suppress header, footer, and status messages                                            |
 
 ## Classification Rules
 
@@ -230,16 +234,18 @@ Executed test time:         273ms
 Wasted retry time:          18ms
 ```
 
-### JSON Output Schema (`v1.0.0`)
+### JSON Output Schema (`v1.1.0`)
 
 Top-level properties:
 
-- `schemaVersion`: `"1.0.0"`
+- `schemaVersion`: `"1.1.0"`
 - `tool`: `{ name: "playwright-flake-analyzer", version: "0.1.0" }`
 - `input`: `{ fileName, startTime, playwrightProjects, globalErrorCount, globalErrors, redactionApplied, filtersApplied }`
 - `metrics`: Reliability counts, rates, retry totals, and durations (`executedDurationMs`, `wastedRetryDurationMs`, `totalDurationMs`)
 - `flakyTests`, `failedTests`, `interruptedTests`, `inconclusiveTests`: Filtered test lists
 - `slowestTests`: Top `slowLimit` executed tests ordered descending by total duration
+- `errorGroups`: Aggregated flaky/failed occurrences grouped by normalized error signature
+- `baseline`: Optional baseline/quarantine comparison (`newFlakyCount`, `knownFlakyCount`, `resolvedFlakyCount`, `newFailedCount`, and key lists)
 - `tests`: Full deterministic list of analyzed logical tests
 - `warnings`: Adapter, global-error, abort, and inconclusive warnings
 - `qualityGate`: `{ configured, passed, checks[] }`
@@ -259,10 +265,26 @@ Normal analysis exits `0` even when flaky or failing tests are detected. Non-zer
 
 ## CI Integration (GitHub Actions)
 
+### Drop-in Composite Action (`Palonziy/playwright-flake-analyzer`)
+
 ```yaml
 - name: Run Playwright tests
   run: npx playwright test
 
+- name: Analyze Playwright reliability
+  if: always()
+  uses: Palonziy/playwright-flake-analyzer@main
+  with:
+    report-path: test-results/report.json
+    max-flaky-rate: '2'
+    fail-on-interrupted: 'true'
+    post-summary: 'true'
+    emit-annotations: 'true'
+```
+
+### Direct CLI Usage
+
+```yaml
 - name: Analyze Playwright reliability
   if: always()
   run: |
@@ -278,6 +300,22 @@ To publish the Markdown report directly in the GitHub Actions job summary:
 
 ```bash
 pw-flake analyze test-results/report.json --format markdown --quiet >> "$GITHUB_STEP_SUMMARY"
+```
+
+### Quarantine / Baseline Example
+
+Keep existing known flaky tests from blocking pull requests while failing immediately on any newly introduced flake:
+
+```json
+{
+  "quarantined": [
+    { "file": "tests/legacy.spec.ts", "title": "legacy checkout flow", "project": "chromium" }
+  ]
+}
+```
+
+```bash
+pw-flake analyze test-results/report.json --baseline .pwflake-quarantine.json --max-new-flaky-count 0
 ```
 
 ## Supported Versions

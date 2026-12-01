@@ -6,10 +6,13 @@ import type {
   AnalysisOptions,
   AnalysisReport,
   AnalyzedTestCase,
+  BaselineComparison,
   NormalizedReport,
   NormalizedTestCase,
 } from '../domain/types.js';
+import { compareAgainstBaseline } from './baseline.js';
 import { classifyTestCase } from './classifier.js';
+import { groupErrorsBySignature } from './error-grouping.js';
 import {
   DEFAULT_SLOW_LIMIT,
   calculateMetrics,
@@ -86,7 +89,18 @@ export function analyzeNormalizedReport(
 
   const metrics = calculateMetrics(analyzedTests, normalized.reportDurationMs);
   const slowestTests = identifySlowestTests(analyzedTests, slowLimit, slowThresholdMs);
-  const qualityGate = evaluateQualityGate(metrics, options.qualityGate);
+  const errorGroups = groupErrorsBySignature(analyzedTests);
+
+  let baseline: BaselineComparison | undefined;
+  if (options.baselineData !== undefined) {
+    baseline = compareAgainstBaseline(
+      analyzedTests,
+      options.baselineData,
+      options.baselineSource ?? 'baseline.json',
+    );
+  }
+
+  const qualityGate = evaluateQualityGate(metrics, options.qualityGate, baseline);
 
   const warnings: string[] = [...normalized.adapterWarnings];
   if (analyzedTests.length === 0) {
@@ -112,7 +126,7 @@ export function analyzeNormalizedReport(
     );
   }
 
-  return {
+  const report: AnalysisReport = {
     schemaVersion: REPORT_SCHEMA_VERSION,
     tool: {
       name: 'playwright-flake-analyzer',
@@ -136,10 +150,17 @@ export function analyzeNormalizedReport(
     interruptedTests: analyzedTests.filter((t) => t.outcome === 'interrupted'),
     inconclusiveTests: analyzedTests.filter((t) => t.outcome === 'inconclusive'),
     slowestTests,
+    errorGroups,
     tests: analyzedTests,
     warnings,
     qualityGate,
   };
+
+  if (baseline !== undefined) {
+    report.baseline = baseline;
+  }
+
+  return report;
 }
 
 export function analyzePlaywrightReport(

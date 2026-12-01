@@ -3,7 +3,9 @@ export {
   analyzeNormalizedReport,
   analyzePlaywrightReport,
 } from './analyzer/analyze.js';
+export { compareAgainstBaseline } from './analyzer/baseline.js';
 export { classifyTestCase } from './analyzer/classifier.js';
+export { groupErrorsBySignature, normalizeErrorSignature } from './analyzer/error-grouping.js';
 export { DEFAULT_SLOW_LIMIT, calculateMetrics, identifySlowestTests } from './analyzer/metrics.js';
 export { evaluateQualityGate } from './analyzer/quality-gate.js';
 export { adaptPlaywrightReport } from './adapter/playwright-adapter.js';
@@ -21,6 +23,8 @@ export type {
   AnalysisReport,
   AnalyzedTestCase,
   AttemptStatus,
+  BaselineComparison,
+  ErrorGroupSummary,
   LogicalTestOutcome,
   LogicalTestSubStatus,
   NormalizedAttempt,
@@ -34,11 +38,14 @@ export type {
   SourceLocation,
   TestAnnotationInfo,
 } from './domain/types.js';
+export { DEFAULT_CONFIG_FILENAMES, loadCliConfig } from './cli/config-loader.js';
+export type { LoadedConfigResult, PwFlakeFileConfig } from './cli/config-loader.js';
 export { EXIT_CODES } from './cli/exit-codes.js';
 export type { ExitCode } from './cli/exit-codes.js';
 export { runCli } from './cli/program.js';
 export { readJsonFromStdin, readJsonReportFile } from './input/file-reader.js';
 export { validateOutputPath, writeOutputFile } from './input/file-writer.js';
+export { renderGithubAnnotations } from './reporters/github-annotations-reporter.js';
 export { renderHtmlReport, serializeReportForHtmlScript } from './reporters/html-reporter.js';
 export { renderJsonReport } from './reporters/json-reporter.js';
 export { renderMarkdownReport } from './reporters/markdown-reporter.js';

@@ -1,0 +1,177 @@
+name: 'Playwright Flake Analyzer'
+description: 'Analyze Playwright JSON reports for flaky tests, error signatures, baseline regressions, and CI quality gates.'
+author: 'Quality Engineering Toolkit Contributors'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  report-path:
+    description: 'Path to the Playwright JSON report file'
+    required: true
+  baseline:
+    description: 'Optional path to a baseline report or quarantine JSON file'
+    required: false
+    default: ''
+  config:
+    description: 'Optional path to .pwflakerc.json or pw-flake.config.json'
+    required: false
+    default: ''
+  max-flaky-rate:
+    description: 'Maximum allowed flaky rate percentage (0-100)'
+    required: false
+    default: ''
+  max-flaky-count:
+    description: 'Maximum allowed flaky test count'
+    required: false
+    default: ''
+  max-new-flaky-count:
+    description: 'Maximum allowed new flaky tests compared to baseline'
+    required: false
+    default: ''
+  max-new-flaky-rate:
+    description: 'Maximum allowed new flaky rate compared to baseline (0-100)'
+    required: false
+    default: ''
+  max-failure-rate:
+    description: 'Maximum allowed failure rate percentage (0-100)'
+    required: false
+    default: ''
+  max-failed-count:
+    description: 'Maximum allowed failed test count'
+    required: false
+    default: ''
+  fail-on-interrupted:
+    description: 'Fail if any test was interrupted or unexecuted (true/false)'
+    required: false
+    default: 'false'
+  fail-on-inconclusive:
+    description: 'Fail if any test classification is inconclusive (true/false)'
+    required: false
+    default: 'false'
+  post-summary:
+    description: 'Append Markdown reliability report to GitHub Actions Step Summary (true/false)'
+    required: false
+    default: 'true'
+  emit-annotations:
+    description: 'Emit inline GitHub Actions warning/error annotations (true/false)'
+    required: false
+    default: 'true'
+  html-output:
+    description: 'Optional file path to write an interactive HTML report artifact'
+    required: false
+    default: ''
+
+outputs:
+  flaky-rate:
+    description: 'Computed flaky rate percentage'
+    value: ${{ steps.run-analyzer.outputs.flaky-rate }}
+  failure-rate:
+    description: 'Computed failure rate percentage'
+    value: ${{ steps.run-analyzer.outputs.failure-rate }}
+  pass-rate:
+    description: 'Computed pass rate percentage'
+    value: ${{ steps.run-analyzer.outputs.pass-rate }}
+  flaky-count:
+    description: 'Number of flaky tests'
+    value: ${{ steps.run-analyzer.outputs.flaky-count }}
+  failed-count:
+    description: 'Number of failed tests'
+    value: ${{ steps.run-analyzer.outputs.failed-count }}
+  new-flaky-count:
+    description: 'Number of new flaky tests relative to baseline (empty if no baseline)'
+    value: ${{ steps.run-analyzer.outputs.new-flaky-count }}
+  gate-passed:
+    description: 'Whether the configured quality gate passed (true/false)'
+    value: ${{ steps.run-analyzer.outputs.gate-passed }}
+  exit-code:
+    description: 'Process exit code returned by pw-flake'
+    value: ${{ steps.run-analyzer.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build Playwright Flake Analyzer
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --no-audit --no-fund
+        npm run build
+
+    - name: Run Playwright Flake Analyzer
+      id: run-analyzer
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_MAX_FLAKY_RATE: ${{ inputs.max-flaky-rate }}
+        INPUT_MAX_FLAKY_COUNT: ${{ inputs.max-flaky-count }}
+        INPUT_MAX_NEW_FLAKY_COUNT: ${{ inputs.max-new-flaky-count }}
+        INPUT_MAX_NEW_FLAKY_RATE: ${{ inputs.max-new-flaky-rate }}
+        INPUT_MAX_FAILURE_RATE: ${{ inputs.max-failure-rate }}
+        INPUT_MAX_FAILED_COUNT: ${{ inputs.max-failed-count }}
+        INPUT_FAIL_ON_INTERRUPTED: ${{ inputs.fail-on-interrupted }}
+        INPUT_FAIL_ON_INCONCLUSIVE: ${{ inputs.fail-on-inconclusive }}
+        INPUT_POST_SUMMARY: ${{ inputs.post-summary }}
+        INPUT_EMIT_ANNOTATIONS: ${{ inputs.emit-annotations }}
+        INPUT_HTML_OUTPUT: ${{ inputs.html-output }}
+      run: |
+        set +e
+        BIN="${ACTION_PATH}/dist/cli/bin.js"
+        ARGS=(analyze "$INPUT_REPORT_PATH")
+
+        [ -n "$INPUT_BASELINE" ] && ARGS+=(--baseline "$INPUT_BASELINE")
+        [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
+        [ -n "$INPUT_MAX_FLAKY_RATE" ] && ARGS+=(--max-flaky-rate "$INPUT_MAX_FLAKY_RATE")
+        [ -n "$INPUT_MAX_FLAKY_COUNT" ] && ARGS+=(--max-flaky-count "$INPUT_MAX_FLAKY_COUNT")
+        [ -n "$INPUT_MAX_NEW_FLAKY_COUNT" ] && ARGS+=(--max-new-flaky-count "$INPUT_MAX_NEW_FLAKY_COUNT")
+        [ -n "$INPUT_MAX_NEW_FLAKY_RATE" ] && ARGS+=(--max-new-flaky-rate "$INPUT_MAX_NEW_FLAKY_RATE")
+        [ -n "$INPUT_MAX_FAILURE_RATE" ] && ARGS+=(--max-failure-rate "$INPUT_MAX_FAILURE_RATE")
+        [ -n "$INPUT_MAX_FAILED_COUNT" ] && ARGS+=(--max-failed-count "$INPUT_MAX_FAILED_COUNT")
+        [ "$INPUT_FAIL_ON_INTERRUPTED" = "true" ] && ARGS+=(--fail-on-interrupted)
+        [ "$INPUT_FAIL_ON_INCONCLUSIVE" = "true" ] && ARGS+=(--fail-on-inconclusive)
+
+        JSON_OUT=$(mktemp)
+        node "$BIN" "${ARGS[@]}" --format json --output "$JSON_OUT" --overwrite
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ] || [ "$EXIT_CODE" -eq 2 ]; then
+          node -e "
+            const fs = require('fs');
+            const r = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              const lines = [
+                'flaky-rate=' + r.metrics.flakyRatePercent,
+                'failure-rate=' + r.metrics.failureRatePercent,
+                'pass-rate=' + r.metrics.passRatePercent,
+                'flaky-count=' + r.metrics.flakyTests,
+                'failed-count=' + r.metrics.failedTests,
+                'new-flaky-count=' + (r.baseline ? r.baseline.newFlakyCount : ''),
+                'gate-passed=' + r.qualityGate.passed,
+                'exit-code=' + process.argv[2],
+              ];
+              fs.appendFileSync(out, lines.join('\n') + '\n');
+            }
+          " "$JSON_OUT" "$EXIT_CODE"
+
+          if [ "$INPUT_POST_SUMMARY" = "true" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            node "$BIN" "${ARGS[@]}" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+          if [ "$INPUT_EMIT_ANNOTATIONS" = "true" ]; then
+            node "$BIN" "${ARGS[@]}" --format github-annotations || true
+          fi
+
+          if [ -n "$INPUT_HTML_OUTPUT" ]; then
+            node "$BIN" "${ARGS[@]}" --format html --output "$INPUT_HTML_OUTPUT" --overwrite || true
+          fi
+        else
+          echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        fi
+
+        rm -f "$JSON_OUT"
+        exit "$EXIT_CODE"

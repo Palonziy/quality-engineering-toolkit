@@ -28,7 +28,6 @@ function formatInlineCode(value: string): string {
   if (!sanitized.includes('`')) {
     return `\`${sanitized}\``;
   }
-  // CommonMark double-backtick fence safely encloses single backticks.
   const padded =
     sanitized.startsWith('`') || sanitized.endsWith('`') ? ` ${sanitized} ` : sanitized;
   return `\`\`${padded}\`\``;
@@ -88,6 +87,23 @@ export function renderMarkdownReport(
   }
   lines.push('');
 
+  if (report.baseline) {
+    lines.push('## Baseline Comparison');
+    lines.push('');
+    lines.push(`Baseline source: ${formatInlineCode(report.baseline.baselineSource)}`);
+    lines.push('');
+    lines.push('| Metric | Count |');
+    lines.push('| --- | ---: |');
+    lines.push(`| New flaky tests | ${String(report.baseline.newFlakyCount)} |`);
+    lines.push(`| Known / baselined flaky tests | ${String(report.baseline.knownFlakyCount)} |`);
+    lines.push(`| Resolved flaky tests | ${String(report.baseline.resolvedFlakyCount)} |`);
+    lines.push(`| New failed tests | ${String(report.baseline.newFailedCount)} |`);
+    lines.push('');
+  }
+
+  const newFlakySet = new Set(report.baseline?.newFlakyTestKeys ?? []);
+  const knownFlakySet = new Set(report.baseline?.knownFlakyTestKeys ?? []);
+
   if (report.flakyTests.length > 0) {
     const { visible, omittedCount } = sliceForDisplay(report.flakyTests, maxDisplay);
     lines.push('## Flaky Tests');
@@ -96,8 +112,13 @@ export function renderMarkdownReport(
     lines.push('| --- | --- | --- | ---: | --- | ---: | --- |');
     for (const test of visible) {
       const seq = test.attempts.map((a) => a.status).join(' -> ');
+      const tag = newFlakySet.has(test.testKey)
+        ? ' `[NEW]`'
+        : knownFlakySet.has(test.testKey)
+          ? ' `[KNOWN]`'
+          : '';
       lines.push(
-        `| ${escapeMdText(test.fullTitle)} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${String(test.attemptCount)} | ${escapeMdText(seq)} | ${formatDuration(test.totalDurationMs)} | ${escapeMdText(test.primaryErrorSummary ?? '-')} |`,
+        `| ${escapeMdText(test.fullTitle)}${tag} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${String(test.attemptCount)} | ${escapeMdText(seq)} | ${formatDuration(test.totalDurationMs)} | ${escapeMdText(test.primaryErrorSummary ?? '-')} |`,
       );
     }
     if (omittedCount > 0) {
@@ -124,6 +145,26 @@ export function renderMarkdownReport(
       lines.push('');
       lines.push(
         `_Showing first ${String(visible.length)} of ${String(report.failedTests.length)} failed tests. Use \`--max-display 0\` or \`--format json\` to inspect all._`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (report.errorGroups.length > 0) {
+    const { visible, omittedCount } = sliceForDisplay(report.errorGroups, maxDisplay);
+    lines.push('## Top Error Signatures');
+    lines.push('');
+    lines.push('| Signature | Occurrences | Flaky | Failed | Projects |');
+    lines.push('| --- | ---: | ---: | ---: | --- |');
+    for (const group of visible) {
+      lines.push(
+        `| ${escapeMdText(group.signature)} | ${String(group.count)} | ${String(group.flakyCount)} | ${String(group.failedCount)} | ${escapeMdText(group.projects.join(', '))} |`,
+      );
+    }
+    if (omittedCount > 0) {
+      lines.push('');
+      lines.push(
+        `_Showing first ${String(visible.length)} of ${String(report.errorGroups.length)} error signatures._`,
       );
     }
     lines.push('');

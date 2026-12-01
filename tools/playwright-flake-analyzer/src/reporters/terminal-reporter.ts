@@ -115,12 +115,40 @@ export function renderTerminalReport(
   }
   lines.push('');
 
+  if (report.baseline) {
+    lines.push(palette.bold('Baseline Comparison'));
+    lines.push(divider);
+    lines.push(padRow('Baseline source:', report.baseline.baselineSource));
+    lines.push(
+      padRow(
+        'New flaky tests:',
+        report.baseline.newFlakyCount > 0
+          ? palette.yellow(String(report.baseline.newFlakyCount))
+          : palette.green('0'),
+      ),
+    );
+    lines.push(padRow('Known / baselined:', String(report.baseline.knownFlakyCount)));
+    lines.push(
+      padRow('Resolved flakes:', palette.green(String(report.baseline.resolvedFlakyCount))),
+    );
+    lines.push(padRow('New failed tests:', String(report.baseline.newFailedCount)));
+    lines.push('');
+  }
+
+  const newFlakySet = new Set(report.baseline?.newFlakyTestKeys ?? []);
+  const knownFlakySet = new Set(report.baseline?.knownFlakyTestKeys ?? []);
+
   if (report.flakyTests.length > 0) {
     const { visible, omittedCount } = sliceForDisplay(report.flakyTests, maxDisplay);
     lines.push(palette.yellow(palette.bold('Flaky Tests')));
     lines.push(divider);
     visible.forEach((test, index) => {
-      lines.push(`${String(index + 1)}. ${formatTestLocation(test)}`);
+      const badge = newFlakySet.has(test.testKey)
+        ? ' [NEW]'
+        : knownFlakySet.has(test.testKey)
+          ? ' [KNOWN]'
+          : '';
+      lines.push(`${String(index + 1)}. ${formatTestLocation(test)}${badge}`);
       lines.push(`   Test:     ${test.fullTitle}`);
       lines.push(
         `   Attempts: ${String(test.attemptCount)} (${formatAttemptSequence(test)}) | Duration: ${formatDuration(test.totalDurationMs)}`,
@@ -160,6 +188,22 @@ export function renderTerminalReport(
           `... and ${String(omittedCount)} more failed test(s). Use --max-display 0 or --format json to inspect all.`,
         ),
       );
+    }
+    lines.push('');
+  }
+
+  if (report.errorGroups.length > 0) {
+    const { visible, omittedCount } = sliceForDisplay(report.errorGroups, maxDisplay);
+    lines.push(palette.bold('Top Error Signatures'));
+    lines.push(divider);
+    visible.forEach((group, index) => {
+      lines.push(
+        `${String(index + 1)}. [${String(group.count)}x | flaky:${String(group.flakyCount)} failed:${String(group.failedCount)}] (${group.projects.join(', ')})`,
+      );
+      lines.push(`   ${group.signature}`);
+    });
+    if (omittedCount > 0) {
+      lines.push(palette.dim(`... and ${String(omittedCount)} more error signature(s).`));
     }
     lines.push('');
   }

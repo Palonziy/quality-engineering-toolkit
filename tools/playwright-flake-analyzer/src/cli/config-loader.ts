@@ -1,0 +1,97 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import { CliUsageError, InputFileError } from '../domain/errors.js';
+
+export const DEFAULT_CONFIG_FILENAMES = ['.pwflakerc.json', 'pw-flake.config.json'] as const;
+
+const ConfigSchema = z
+  .object({
+    format: z.enum(['terminal', 'json', 'markdown', 'html', 'github-annotations']).optional(),
+    baseline: z.string().min(1).optional(),
+    maxFlakyRate: z.number().min(0).max(100).optional(),
+    maxFlakyCount: z.number().int().min(0).max(1_000_000).optional(),
+    maxNewFlakyCount: z.number().int().min(0).max(1_000_000).optional(),
+    maxNewFlakyRate: z.number().min(0).max(100).optional(),
+    maxFailureRate: z.number().min(0).max(100).optional(),
+    maxFailedCount: z.number().int().min(0).max(1_000_000).optional(),
+    failOnInterrupted: z.boolean().optional(),
+    failOnInconclusive: z.boolean().optional(),
+    slowLimit: z.number().int().min(0).max(1000).optional(),
+    slowThreshold: z.number().min(0).max(86_400_000).optional(),
+    maxDisplay: z.number().int().min(0).max(1_000_000).optional(),
+    maxInputMb: z.number().min(0.001).max(512).optional(),
+    project: z.array(z.string().min(1)).optional(),
+    tag: z.array(z.string().min(1)).optional(),
+    redact: z.boolean().optional(),
+    color: z.boolean().optional(),
+    quiet: z.boolean().optional(),
+  })
+  .strict();
+
+export type PwFlakeFileConfig = z.infer<typeof ConfigSchema>;
+
+export interface LoadedConfigResult {
+  configPath: string | null;
+  config: PwFlakeFileConfig;
+}
+
+export function loadCliConfig(
+  explicitConfigPath?: string,
+  cwd: string = process.cwd(),
+): LoadedConfigResult {
+  let targetPath: string | null = null;
+
+  if (explicitConfigPath !== undefined) {
+    if (!explicitConfigPath.trim() || explicitConfigPath.includes('\0')) {
+      throw new CliUsageError('Config path must not be empty or contain null bytes.');
+    }
+    const resolved = path.resolve(cwd, explicitConfigPath);
+    if (!fs.existsSync(resolved)) {
+      throw new InputFileError(`Config file not found: "${explicitConfigPath}".`);
+    }
+    targetPath = resolved;
+  } else {
+    for (const candidate of DEFAULT_CONFIG_FILENAMES) {
+      const resolved = path.resolve(cwd, candidate);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        targetPath = resolved;
+        break;
+      }
+    }
+  }
+
+  if (!targetPath) {
+    return { configPath: null, config: {} };
+  }
+
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(targetPath, 'utf8');
+  } catch (err) {
+    throw new InputFileError(
+      `Failed to read config file "${targetPath}": ${(err as Error).message}`,
+    );
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch (err) {
+    throw new InputFileError(
+      `Invalid JSON in config file "${targetPath}": ${(err as Error).message}`,
+    );
+  }
+
+  const validated = ConfigSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    const issue = validated.error.issues[0];
+    const detail = issue ? `${issue.path.join('.') || 'root'}: ${issue.message}` : 'invalid schema';
+    throw new CliUsageError(`Invalid config in "${targetPath}" (${detail}).`);
+  }
+
+  return {
+    configPath: targetPath,
+    config: validated.data,
+  };
+}

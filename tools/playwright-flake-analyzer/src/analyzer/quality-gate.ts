@@ -1,5 +1,6 @@
 import { CliUsageError } from '../domain/errors.js';
 import type {
+  BaselineComparison,
   QualityGateCheck,
   QualityGateConfig,
   QualityGateResult,
@@ -22,9 +23,14 @@ function assertNonNegativeInt(value: number, name: string): void {
   }
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 export function evaluateQualityGate(
   metrics: ReliabilityMetrics,
   config: QualityGateConfig = {},
+  baseline?: BaselineComparison,
 ): QualityGateResult {
   const checks: QualityGateCheck[] = [];
 
@@ -53,6 +59,48 @@ export function evaluateQualityGate(
       message: passed
         ? `Flaky test count ${String(metrics.flakyTests)} is within limit <= ${String(config.maxFlakyCount)}.`
         : `Flaky test count ${String(metrics.flakyTests)} exceeds maximum allowed ${String(config.maxFlakyCount)}.`,
+    });
+  }
+
+  if (config.maxNewFlakyCount !== undefined) {
+    assertNonNegativeInt(config.maxNewFlakyCount, 'maxNewFlakyCount');
+    if (!baseline) {
+      throw new CliUsageError(
+        'Quality gate "maxNewFlakyCount" requires --baseline or --quarantine to identify new flaky tests.',
+      );
+    }
+    const passed = baseline.newFlakyCount <= config.maxNewFlakyCount;
+    checks.push({
+      rule: 'maxNewFlakyCount',
+      passed,
+      actual: baseline.newFlakyCount,
+      threshold: config.maxNewFlakyCount,
+      message: passed
+        ? `New flaky test count ${String(baseline.newFlakyCount)} is within limit <= ${String(config.maxNewFlakyCount)}.`
+        : `New flaky test count ${String(baseline.newFlakyCount)} exceeds maximum allowed ${String(config.maxNewFlakyCount)} (${String(baseline.knownFlakyCount)} baselined).`,
+    });
+  }
+
+  if (config.maxNewFlakyRate !== undefined) {
+    assertFiniteRange(config.maxNewFlakyRate, 'maxNewFlakyRate', 0, 100);
+    if (!baseline) {
+      throw new CliUsageError(
+        'Quality gate "maxNewFlakyRate" requires --baseline or --quarantine to identify new flaky tests.',
+      );
+    }
+    const newFlakyRate =
+      metrics.executedLogicalTests > 0
+        ? round2((baseline.newFlakyCount / metrics.executedLogicalTests) * 100)
+        : 0;
+    const passed = newFlakyRate <= config.maxNewFlakyRate;
+    checks.push({
+      rule: 'maxNewFlakyRate',
+      passed,
+      actual: newFlakyRate,
+      threshold: config.maxNewFlakyRate,
+      message: passed
+        ? `New flaky rate ${newFlakyRate.toFixed(2)}% is within limit <= ${String(config.maxNewFlakyRate)}%.`
+        : `New flaky rate ${newFlakyRate.toFixed(2)}% exceeds maximum allowed ${String(config.maxNewFlakyRate)}%.`,
     });
   }
 

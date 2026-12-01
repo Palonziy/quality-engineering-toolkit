@@ -102,6 +102,38 @@ describe('CLI behavior and exit codes', () => {
     const htmlContent = fs.readFileSync(outHtml, 'utf8');
     expect(htmlContent).toContain('<!DOCTYPE html>');
     expect(htmlContent).toContain('Playwright Flake Analyzer');
+
+    const annRes = await invokeInMemory(['analyze', fixturePath, '--format', 'github-annotations']);
+    expect(annRes.exitCode).toBe(EXIT_CODES.SUCCESS);
+    expect(annRes.stdout).toContain('::warning file=auth.spec.mjs');
+
+    // Default command shorthand (omitting "analyze")
+    const defaultCmdRes = await invokeInMemory([fixturePath, '--format', 'json']);
+    expect(defaultCmdRes.exitCode).toBe(EXIT_CODES.SUCCESS);
+    expect((JSON.parse(defaultCmdRes.stdout) as { schemaVersion: string }).schemaVersion).toBe(
+      '1.1.0',
+    );
+  });
+
+  it('supports --config and --baseline with CLI flags overriding config values', async () => {
+    const cfgPath = path.join(tempDir, 'pw-flake.config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        format: 'json',
+        maxNewFlakyCount: 0,
+        baseline: fixturePath,
+      }),
+      'utf8',
+    );
+
+    const res = await invokeInMemory(['analyze', fixturePath, '--config', cfgPath]);
+    expect(res.exitCode).toBe(EXIT_CODES.SUCCESS);
+    const parsed = JSON.parse(res.stdout) as {
+      baseline: { knownFlakyCount: number; newFlakyCount: number };
+    };
+    expect(parsed.baseline.knownFlakyCount).toBe(2);
+    expect(parsed.baseline.newFlakyCount).toBe(0);
   });
 
   it('enforces quality gates, exits with code 2, and prints gate failures to stderr when --output is set', async () => {
@@ -195,7 +227,7 @@ describe('CLI behavior and exit codes', () => {
       schemaVersion: string;
       metrics: { totalLogicalTests: number };
     };
-    expect(parsed.schemaVersion).toBe('1.0.0');
+    expect(parsed.schemaVersion).toBe('1.1.0');
     expect(parsed.metrics.totalLogicalTests).toBe(18);
 
     // Exit 0 via stdin "-"

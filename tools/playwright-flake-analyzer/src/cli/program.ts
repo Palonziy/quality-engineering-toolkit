@@ -9,15 +9,17 @@ import {
   readJsonReportFile,
 } from '../input/file-reader.js';
 import { validateOutputPath, writeOutputFile } from '../input/file-writer.js';
+import { renderGithubAnnotations } from '../reporters/github-annotations-reporter.js';
 import { DEFAULT_MAX_DISPLAY } from '../reporters/format-helpers.js';
 import { renderHtmlReport } from '../reporters/html-reporter.js';
 import { renderJsonReport } from '../reporters/json-reporter.js';
 import { renderMarkdownReport } from '../reporters/markdown-reporter.js';
 import { renderTerminalReport } from '../reporters/terminal-reporter.js';
 import { startLiveReportServer } from '../server/live-server.js';
+import { loadCliConfig } from './config-loader.js';
 import { EXIT_CODES } from './exit-codes.js';
 
-export type OutputFormat = 'terminal' | 'json' | 'markdown' | 'html';
+export type OutputFormat = 'terminal' | 'json' | 'markdown' | 'html' | 'github-annotations';
 
 const MAX_INPUT_MB_CEILING = MAX_ALLOWED_INPUT_BYTES / (1024 * 1024);
 
@@ -25,8 +27,11 @@ export interface AnalyzeCliOptions {
   format: OutputFormat;
   output?: string;
   overwrite: boolean;
+  baseline?: string;
   maxFlakyRate?: number;
   maxFlakyCount?: number;
+  maxNewFlakyCount?: number;
+  maxNewFlakyRate?: number;
   maxFailureRate?: number;
   maxFailedCount?: number;
   failOnInterrupted: boolean;
@@ -50,11 +55,15 @@ export interface CliIo {
 }
 
 interface RawCommanderOptions {
+  config?: string;
   format?: string;
   output?: string;
   overwrite?: boolean;
+  baseline?: string;
   maxFlakyRate?: string;
   maxFlakyCount?: string;
+  maxNewFlakyCount?: string;
+  maxNewFlakyRate?: string;
   maxFailureRate?: string;
   maxFailedCount?: string;
   failOnInterrupted?: boolean;
@@ -107,12 +116,13 @@ function parseFormat(raw: string): OutputFormat {
     normalized === 'terminal' ||
     normalized === 'json' ||
     normalized === 'markdown' ||
-    normalized === 'html'
+    normalized === 'html' ||
+    normalized === 'github-annotations'
   ) {
     return normalized;
   }
   throw new CliUsageError(
-    `Invalid format "${raw}". Supported formats: terminal, json, markdown, html.`,
+    `Invalid format "${raw}". Supported formats: terminal, json, markdown, html, github-annotations.`,
   );
 }
 
@@ -127,6 +137,12 @@ function buildQualityGateConfig(opts: Partial<AnalyzeCliOptions>): QualityGateCo
   }
   if (opts.maxFlakyCount !== undefined) {
     gate.maxFlakyCount = opts.maxFlakyCount;
+  }
+  if (opts.maxNewFlakyCount !== undefined) {
+    gate.maxNewFlakyCount = opts.maxNewFlakyCount;
+  }
+  if (opts.maxNewFlakyRate !== undefined) {
+    gate.maxNewFlakyRate = opts.maxNewFlakyRate;
   }
   if (opts.maxFailureRate !== undefined) {
     gate.maxFailureRate = opts.maxFailureRate;
@@ -143,46 +159,127 @@ function buildQualityGateConfig(opts: Partial<AnalyzeCliOptions>): QualityGateCo
   return gate;
 }
 
-function parseSharedGateOptions(rawOpts: RawCommanderOptions): Partial<AnalyzeCliOptions> {
-  const parsed: Partial<AnalyzeCliOptions> = {
-    failOnInterrupted: Boolean(rawOpts.failOnInterrupted),
-    failOnInconclusive: Boolean(rawOpts.failOnInconclusive),
-    slowLimit: parseNonNegativeInt(
-      rawOpts.slowLimit ?? String(DEFAULT_SLOW_LIMIT),
-      '--slow-limit',
-      1000,
-    ),
-    slowThreshold: parseFiniteNumber(
-      rawOpts.slowThreshold ?? '0',
-      '--slow-threshold',
-      0,
-      86_400_000,
-    ),
-    maxInputMb: parseFiniteNumber(
-      rawOpts.maxInputMb ?? '50',
-      '--max-input-mb',
-      0.001,
-      MAX_INPUT_MB_CEILING,
-    ),
-    projectFilter: rawOpts.project ?? [],
-    tagFilter: rawOpts.tag ?? [],
-    redact: rawOpts.redact !== false,
+function isCliSource(cmd: Command, optName: string): boolean {
+  return cmd.getOptionValueSource(optName) === 'cli';
+}
+
+function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): AnalyzeCliOptions {
+  const { config } = loadCliConfig(rawOpts.config);
+
+  const format = isCliSource(cmd, 'format')
+    ? parseFormat(rawOpts.format ?? 'terminal')
+    : (config.format ?? parseFormat(rawOpts.format ?? 'terminal'));
+
+  const slowLimit = isCliSource(cmd, 'slowLimit')
+    ? parseNonNegativeInt(rawOpts.slowLimit ?? String(DEFAULT_SLOW_LIMIT), '--slow-limit', 1000)
+    : (config.slowLimit ?? DEFAULT_SLOW_LIMIT);
+
+  const slowThreshold = isCliSource(cmd, 'slowThreshold')
+    ? parseFiniteNumber(rawOpts.slowThreshold ?? '0', '--slow-threshold', 0, 86_400_000)
+    : (config.slowThreshold ?? 0);
+
+  const maxDisplay = isCliSource(cmd, 'maxDisplay')
+    ? parseNonNegativeInt(rawOpts.maxDisplay ?? String(DEFAULT_MAX_DISPLAY), '--max-display')
+    : (config.maxDisplay ?? DEFAULT_MAX_DISPLAY);
+
+  const maxInputMb = isCliSource(cmd, 'maxInputMb')
+    ? parseFiniteNumber(rawOpts.maxInputMb ?? '50', '--max-input-mb', 0.001, MAX_INPUT_MB_CEILING)
+    : (config.maxInputMb ?? 50);
+
+  const projectFilter =
+    isCliSource(cmd, 'project') && (rawOpts.project?.length ?? 0) > 0
+      ? (rawOpts.project ?? [])
+      : (config.project ?? []);
+
+  const tagFilter =
+    isCliSource(cmd, 'tag') && (rawOpts.tag?.length ?? 0) > 0
+      ? (rawOpts.tag ?? [])
+      : (config.tag ?? []);
+
+  const redact = isCliSource(cmd, 'redact') ? rawOpts.redact !== false : (config.redact ?? true);
+
+  const color = isCliSource(cmd, 'color') ? rawOpts.color !== false : (config.color ?? true);
+
+  const quiet = isCliSource(cmd, 'quiet') ? Boolean(rawOpts.quiet) : (config.quiet ?? false);
+
+  const failOnInterrupted = isCliSource(cmd, 'failOnInterrupted')
+    ? Boolean(rawOpts.failOnInterrupted)
+    : (config.failOnInterrupted ?? false);
+
+  const failOnInconclusive = isCliSource(cmd, 'failOnInconclusive')
+    ? Boolean(rawOpts.failOnInconclusive)
+    : (config.failOnInconclusive ?? false);
+
+  const merged: AnalyzeCliOptions = {
+    format,
+    overwrite: Boolean(rawOpts.overwrite),
+    failOnInterrupted,
+    failOnInconclusive,
+    slowLimit,
+    slowThreshold,
+    maxDisplay,
+    maxInputMb,
+    projectFilter,
+    tagFilter,
+    redact,
+    color,
+    quiet,
   };
 
-  if (rawOpts.maxFlakyRate !== undefined) {
-    parsed.maxFlakyRate = parseFiniteNumber(rawOpts.maxFlakyRate, '--max-flaky-rate', 0, 100);
-  }
-  if (rawOpts.maxFlakyCount !== undefined) {
-    parsed.maxFlakyCount = parseNonNegativeInt(rawOpts.maxFlakyCount, '--max-flaky-count');
-  }
-  if (rawOpts.maxFailureRate !== undefined) {
-    parsed.maxFailureRate = parseFiniteNumber(rawOpts.maxFailureRate, '--max-failure-rate', 0, 100);
-  }
-  if (rawOpts.maxFailedCount !== undefined) {
-    parsed.maxFailedCount = parseNonNegativeInt(rawOpts.maxFailedCount, '--max-failed-count');
+  if (typeof rawOpts.output === 'string') {
+    merged.output = rawOpts.output;
   }
 
-  return parsed;
+  const baselinePath = isCliSource(cmd, 'baseline') ? rawOpts.baseline : config.baseline;
+  if (typeof baselinePath === 'string') {
+    merged.baseline = baselinePath;
+  }
+
+  if (rawOpts.maxFlakyRate !== undefined) {
+    merged.maxFlakyRate = parseFiniteNumber(rawOpts.maxFlakyRate, '--max-flaky-rate', 0, 100);
+  } else if (config.maxFlakyRate !== undefined) {
+    merged.maxFlakyRate = config.maxFlakyRate;
+  }
+
+  if (rawOpts.maxFlakyCount !== undefined) {
+    merged.maxFlakyCount = parseNonNegativeInt(rawOpts.maxFlakyCount, '--max-flaky-count');
+  } else if (config.maxFlakyCount !== undefined) {
+    merged.maxFlakyCount = config.maxFlakyCount;
+  }
+
+  if (rawOpts.maxNewFlakyCount !== undefined) {
+    merged.maxNewFlakyCount = parseNonNegativeInt(
+      rawOpts.maxNewFlakyCount,
+      '--max-new-flaky-count',
+    );
+  } else if (config.maxNewFlakyCount !== undefined) {
+    merged.maxNewFlakyCount = config.maxNewFlakyCount;
+  }
+
+  if (rawOpts.maxNewFlakyRate !== undefined) {
+    merged.maxNewFlakyRate = parseFiniteNumber(
+      rawOpts.maxNewFlakyRate,
+      '--max-new-flaky-rate',
+      0,
+      100,
+    );
+  } else if (config.maxNewFlakyRate !== undefined) {
+    merged.maxNewFlakyRate = config.maxNewFlakyRate;
+  }
+
+  if (rawOpts.maxFailureRate !== undefined) {
+    merged.maxFailureRate = parseFiniteNumber(rawOpts.maxFailureRate, '--max-failure-rate', 0, 100);
+  } else if (config.maxFailureRate !== undefined) {
+    merged.maxFailureRate = config.maxFailureRate;
+  }
+
+  if (rawOpts.maxFailedCount !== undefined) {
+    merged.maxFailedCount = parseNonNegativeInt(rawOpts.maxFailedCount, '--max-failed-count');
+  } else if (config.maxFailedCount !== undefined) {
+    merged.maxFailedCount = config.maxFailedCount;
+  }
+
+  return merged;
 }
 
 export function executeAnalyzeCommand(
@@ -200,6 +297,17 @@ export function executeAnalyzeCommand(
     });
   }
 
+  let baselineData: unknown;
+  let baselineSource: string | undefined;
+  if (options.baseline !== undefined) {
+    if (options.baseline.trim() === '-') {
+      throw new CliUsageError('Baseline path cannot be "-" (stdin). Provide a file path.');
+    }
+    const loadedBaseline = readJsonReportFile(options.baseline, maxBytes);
+    baselineData = loadedBaseline.data;
+    baselineSource = loadedBaseline.fileName;
+  }
+
   const report = analyzePlaywrightReport(loaded.data, {
     inputFileName: loaded.fileName,
     slowLimit: options.slowLimit,
@@ -208,6 +316,8 @@ export function executeAnalyzeCommand(
     projectFilter: options.projectFilter,
     tagFilter: options.tagFilter,
     qualityGate: buildQualityGateConfig(options),
+    ...(baselineData !== undefined ? { baselineData } : {}),
+    ...(baselineSource !== undefined ? { baselineSource } : {}),
   });
 
   let rendered: string;
@@ -220,6 +330,9 @@ export function executeAnalyzeCommand(
       break;
     case 'html':
       rendered = renderHtmlReport(report);
+      break;
+    case 'github-annotations':
+      rendered = renderGithubAnnotations(report, { maxDisplay: options.maxDisplay });
       break;
     case 'terminal': {
       const useColor =
@@ -279,13 +392,19 @@ export function createCliProgram(io: CliIo): {
     })
     .exitOverride();
 
-  program
-    .command('analyze')
+  const analyzeCmd = program
+    .command('analyze', { isDefault: true })
     .description('Analyze a Playwright JSON report file (pass "-" to read JSON from stdin)')
     .argument('<report-path>', 'Path to the Playwright JSON report file, or "-" for stdin')
-    .option('-f, --format <format>', 'Output format: terminal, json, markdown, or html', 'terminal')
+    .option('-c, --config <path>', 'Path to .pwflakerc.json or pw-flake.config.json')
+    .option(
+      '-f, --format <format>',
+      'Output format: terminal, json, markdown, html, or github-annotations',
+      'terminal',
+    )
     .option('-o, --output <path>', 'Write output to file instead of stdout')
     .option('--overwrite', 'Allow overwriting an existing output file', false)
+    .option('-b, --baseline <path>', 'Compare against a baseline report or quarantine JSON file')
     .option(
       '--max-flaky-rate <percent>',
       'Fail with exit code 2 if flaky rate percentage exceeds this value (0-100)',
@@ -293,6 +412,14 @@ export function createCliProgram(io: CliIo): {
     .option(
       '--max-flaky-count <count>',
       'Fail with exit code 2 if flaky test count exceeds this integer',
+    )
+    .option(
+      '--max-new-flaky-count <count>',
+      'Fail with exit code 2 if new flaky test count (vs --baseline) exceeds this integer',
+    )
+    .option(
+      '--max-new-flaky-rate <percent>',
+      'Fail with exit code 2 if new flaky rate (vs --baseline) exceeds this value (0-100)',
     )
     .option(
       '--max-failure-rate <percent>',
@@ -344,52 +471,21 @@ export function createCliProgram(io: CliIo): {
     .option('--no-color', 'Disable ANSI colors in terminal output')
     .option('-q, --quiet', 'Suppress header, footer, and status messages', false)
     .action((reportPath: string, rawOpts: RawCommanderOptions) => {
-      const shared = parseSharedGateOptions(rawOpts);
-      const parsedOptions: AnalyzeCliOptions = {
-        format: parseFormat(rawOpts.format ?? 'terminal'),
-        overwrite: Boolean(rawOpts.overwrite),
-        failOnInterrupted: shared.failOnInterrupted ?? false,
-        failOnInconclusive: shared.failOnInconclusive ?? false,
-        slowLimit: shared.slowLimit ?? DEFAULT_SLOW_LIMIT,
-        slowThreshold: shared.slowThreshold ?? 0,
-        maxDisplay: parseNonNegativeInt(
-          rawOpts.maxDisplay ?? String(DEFAULT_MAX_DISPLAY),
-          '--max-display',
-        ),
-        maxInputMb: shared.maxInputMb ?? 50,
-        projectFilter: shared.projectFilter ?? [],
-        tagFilter: shared.tagFilter ?? [],
-        redact: shared.redact ?? true,
-        color: rawOpts.color !== false,
-        quiet: Boolean(rawOpts.quiet),
-      };
-
-      if (typeof rawOpts.output === 'string') {
-        parsedOptions.output = rawOpts.output;
-      }
-      if (shared.maxFlakyRate !== undefined) {
-        parsedOptions.maxFlakyRate = shared.maxFlakyRate;
-      }
-      if (shared.maxFlakyCount !== undefined) {
-        parsedOptions.maxFlakyCount = shared.maxFlakyCount;
-      }
-      if (shared.maxFailureRate !== undefined) {
-        parsedOptions.maxFailureRate = shared.maxFailureRate;
-      }
-      if (shared.maxFailedCount !== undefined) {
-        parsedOptions.maxFailedCount = shared.maxFailedCount;
-      }
-
-      commandExitCode = executeAnalyzeCommand(reportPath, parsedOptions, io);
+      const merged = mergeOptionsWithConfig(analyzeCmd, rawOpts);
+      commandExitCode = executeAnalyzeCommand(reportPath, merged, io);
     });
 
-  program
+  const serveCmd = program
     .command('serve')
     .description('Start a local live-reloading visual dashboard for a Playwright JSON report')
     .argument('<report-path>', 'Path to the Playwright JSON report file to watch')
+    .option('-c, --config <path>', 'Path to .pwflakerc.json or pw-flake.config.json')
     .option('-p, --port <port>', 'Port on 127.0.0.1 to listen on (0 for random)', '4173')
+    .option('-b, --baseline <path>', 'Compare against a baseline report or quarantine JSON file')
     .option('--max-flaky-rate <percent>', 'Quality gate threshold (0-100)')
     .option('--max-flaky-count <count>', 'Quality gate flaky count integer')
+    .option('--max-new-flaky-count <count>', 'Quality gate new flaky count integer')
+    .option('--max-new-flaky-rate <percent>', 'Quality gate new flaky rate (0-100)')
     .option('--max-failure-rate <percent>', 'Quality gate failure rate (0-100)')
     .option('--max-failed-count <count>', 'Quality gate failed count integer')
     .option('--fail-on-interrupted', 'Quality gate flag for interrupted tests', false)
@@ -410,19 +506,29 @@ export function createCliProgram(io: CliIo): {
     .option('--no-redact', 'Disable conservative redaction of sensitive tokens')
     .action(async (reportPath: string, rawOpts: RawCommanderOptions) => {
       const port = parseNonNegativeInt(rawOpts.port ?? '4173', '--port', 65_535);
-      const shared = parseSharedGateOptions(rawOpts);
-      const maxInputBytes = Math.round((shared.maxInputMb ?? 50) * 1024 * 1024);
+      const merged = mergeOptionsWithConfig(serveCmd, rawOpts);
+      const maxInputBytes = Math.round(merged.maxInputMb * 1024 * 1024);
+
+      let baselineData: unknown;
+      let baselineSource: string | undefined;
+      if (merged.baseline !== undefined) {
+        const loadedBaseline = readJsonReportFile(merged.baseline, maxInputBytes);
+        baselineData = loadedBaseline.data;
+        baselineSource = loadedBaseline.fileName;
+      }
 
       const handle = await startLiveReportServer(reportPath, {
         port,
         maxInputBytes,
         analysisOptions: {
-          slowLimit: shared.slowLimit ?? DEFAULT_SLOW_LIMIT,
-          slowThresholdMs: shared.slowThreshold ?? 0,
-          redact: shared.redact ?? true,
-          projectFilter: shared.projectFilter ?? [],
-          tagFilter: shared.tagFilter ?? [],
-          qualityGate: buildQualityGateConfig(shared),
+          slowLimit: merged.slowLimit,
+          slowThresholdMs: merged.slowThreshold,
+          redact: merged.redact,
+          projectFilter: merged.projectFilter,
+          tagFilter: merged.tagFilter,
+          qualityGate: buildQualityGateConfig(merged),
+          ...(baselineData !== undefined ? { baselineData } : {}),
+          ...(baselineSource !== undefined ? { baselineSource } : {}),
         },
         onLog: (msg) => io.stderr(`[pw-flake serve] ${msg}\n`),
       });

@@ -1,4 +1,4 @@
-export const REPORT_SCHEMA_VERSION = '1.0.0';
+export const REPORT_SCHEMA_VERSION = '1.1.0';
 
 export type LogicalTestOutcome =
   'passed' | 'flaky' | 'failed' | 'expected_failure' | 'skipped' | 'interrupted' | 'inconclusive';
@@ -113,6 +113,28 @@ export interface SlowTestEntry {
   exceedsSlowThreshold: boolean;
 }
 
+export interface ErrorGroupSummary {
+  signature: string;
+  sampleMessage: string;
+  count: number;
+  flakyCount: number;
+  failedCount: number;
+  projects: string[];
+  testKeys: string[];
+}
+
+export interface BaselineComparison {
+  baselineSource: string;
+  newFlakyCount: number;
+  knownFlakyCount: number;
+  resolvedFlakyCount: number;
+  newFailedCount: number;
+  newFlakyTestKeys: string[];
+  knownFlakyTestKeys: string[];
+  resolvedFlakyTestKeys: string[];
+  newFailedTestKeys: string[];
+}
+
 export interface ReliabilityMetrics {
   totalLogicalTests: number;
   executedLogicalTests: number;
@@ -138,6 +160,8 @@ export interface ReliabilityMetrics {
 export interface QualityGateConfig {
   maxFlakyRate?: number;
   maxFlakyCount?: number;
+  maxNewFlakyCount?: number;
+  maxNewFlakyRate?: number;
   maxFailureRate?: number;
   maxFailedCount?: number;
   failOnInterrupted?: boolean;
@@ -167,6 +191,8 @@ export interface AnalysisOptions {
   inputFileName?: string;
   projectFilter?: string[];
   tagFilter?: string[];
+  baselineData?: unknown;
+  baselineSource?: string;
 }
 
 export interface AnalysisReport {
@@ -193,6 +219,8 @@ export interface AnalysisReport {
   interruptedTests: AnalyzedTestCase[];
   inconclusiveTests: AnalyzedTestCase[];
   slowestTests: SlowTestEntry[];
+  errorGroups: ErrorGroupSummary[];
+  baseline?: BaselineComparison;
   tests: AnalyzedTestCase[];
   warnings: string[];
   qualityGate: QualityGateResult;

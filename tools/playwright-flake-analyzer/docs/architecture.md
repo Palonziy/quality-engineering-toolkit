@@ -16,9 +16,11 @@ Input File -> Schema Validation -> Playwright Adapter -> Classifier -> Metrics &
 - `src/analyzer/`:
   - `classifier.ts`: Evaluates `expectedStatus` alongside individual attempt statuses to separate `passed`, `flaky`, `failed` (`persistent_failure` | `unexpected_pass`), `expected_failure`, `skipped` (`explicit_skip` | `cascade_skip`), `interrupted` (`execution_interrupted` | `not_executed`), and `inconclusive`.
   - `metrics.ts`: Computes counts, denominators (`executedLogicalTests`), reliability percentages, retry totals, and slowest test rankings.
+  - `error-grouping.ts`: Normalizes dynamic tokens (`UUID`, timestamps, durations, numbers) into deterministic failure signatures.
+  - `baseline.ts`: Compares current runs against previous reports or quarantine files (`newFlakyTests`, `knownFlakyTests`, `resolvedFlakyTests`).
   - `quality-gate.ts`: Evaluates configured CI thresholds independently of normal analysis.
   - `analyze.ts`: Orchestrates the pure analysis pipeline.
-- `src/reporters/`: Deterministic formatters for Terminal (`terminal-reporter.ts`), versioned JSON (`json-reporter.ts`), GitHub-flavored Markdown (`markdown-reporter.ts`), and self-contained interactive HTML (`html-reporter.ts`).
+- `src/reporters/`: Deterministic formatters for Terminal (`terminal-reporter.ts`), versioned JSON (`json-reporter.ts`), GitHub-flavored Markdown (`markdown-reporter.ts`), GitHub Workflow Annotations (`github-annotations-reporter.ts`), and self-contained interactive HTML (`html-reporter.ts`).
 - `src/server/`: Localhost-only (`127.0.0.1`) live-reloading HTTP + SSE server (`live-server.ts`) watching report updates for `pw-flake serve`.
 - `src/cli/`: Commander CLI definition (`program.ts`), argument validation, stdout/stderr separation, and deterministic exit codes (`exit-codes.ts`).
 

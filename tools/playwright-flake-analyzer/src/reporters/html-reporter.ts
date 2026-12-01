@@ -487,15 +487,32 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 
 .secondary-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
   gap: 18px;
   margin-bottom: 20px;
 }
 
-@media (max-width: 900px) {
-  .secondary-grid {
-    grid-template-columns: 1fr;
-  }
+.error-group-item {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  width: 100%;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.error-group-item:hover {
+  border-color: var(--accent-brand);
+}
+
+.error-group-item[aria-pressed="true"] {
+  border-color: var(--accent-brand);
+  background: var(--accent-brand-soft);
 }
 
 .slow-list {
@@ -736,6 +753,7 @@ const CLIENT_SCRIPT = `
     report: window.__PW_FLAKE_REPORT__,
     outcomeFilter: 'all',
     projectFilter: 'all',
+    signatureFilter: null,
     search: '',
     sortBy: 'default',
     expandedKeys: new Set(),
@@ -1017,9 +1035,40 @@ const CLIENT_SCRIPT = `
     grid.appendChild(kpiPanel);
     shell.appendChild(grid);
 
-    // Secondary row: Slowest tests + Warnings/Global errors
-    if (report.slowestTests.length > 0 || report.warnings.length > 0 || report.input.globalErrors.length > 0) {
+    // Secondary row: Error signature groups + Slowest tests + Warnings/Global errors
+    var errorGroups = report.errorGroups || [];
+    if (errorGroups.length > 0 || report.slowestTests.length > 0 || report.warnings.length > 0 || report.input.globalErrors.length > 0) {
       var secGrid = el('section', 'secondary-grid');
+
+      if (errorGroups.length > 0) {
+        var egPanel = el('div', 'panel');
+        var egHead = el('div', 'panel-header');
+        egHead.appendChild(el('h2', 'panel-title', 'Top Error Signatures'));
+        egHead.appendChild(el('span', 'panel-subtitle', 'Click to filter matching tests'));
+        egPanel.appendChild(egHead);
+        var egList = el('div', 'slow-list');
+        var topGroups = errorGroups.slice(0, 6);
+        for (var egIdx = 0; egIdx < topGroups.length; egIdx++) {
+          (function (grp) {
+            var btn = el('button', 'error-group-item');
+            btn.type = 'button';
+            var isPressed = state.signatureFilter === grp.signature;
+            btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+            var topRow = el('div', 'slow-meta');
+            topRow.appendChild(el('span', 'mono', grp.count + 'x (flaky: ' + grp.flakyCount + ', failed: ' + grp.failedCount + ')'));
+            topRow.appendChild(el('span', 'panel-subtitle', grp.projects.join(', ')));
+            btn.appendChild(topRow);
+            btn.appendChild(el('div', 'mono test-location', grp.signature));
+            btn.addEventListener('click', function () {
+              state.signatureFilter = state.signatureFilter === grp.signature ? null : grp.signature;
+              render();
+            });
+            egList.appendChild(btn);
+          })(topGroups[egIdx]);
+        }
+        egPanel.appendChild(egList);
+        secGrid.appendChild(egPanel);
+      }
 
       if (report.slowestTests.length > 0) {
         var slowPanel = el('div', 'panel');
@@ -1088,6 +1137,20 @@ const CLIENT_SCRIPT = `
       { id: 'interrupted', label: 'Interrupted', count: m.interruptedTests },
       { id: 'inconclusive', label: 'Inconclusive', count: m.inconclusiveTests }
     ];
+
+    if (report.baseline) {
+      filterDefs.splice(2, 0, { id: 'new_flaky', label: 'New Flaky', count: report.baseline.newFlakyCount });
+    }
+
+    var signatureTestKeys = null;
+    if (state.signatureFilter) {
+      for (var sg = 0; sg < errorGroups.length; sg++) {
+        if (errorGroups[sg].signature === state.signatureFilter) {
+          signatureTestKeys = new Set(errorGroups[sg].testKeys);
+          break;
+        }
+      }
+    }
 
     for (var f = 0; f < filterDefs.length; f++) {
       (function (fd) {
@@ -1159,8 +1222,14 @@ const CLIENT_SCRIPT = `
     explorer.appendChild(controls);
 
     var q = state.search.trim().toLowerCase();
+    var newFlakySet = new Set(report.baseline ? report.baseline.newFlakyTestKeys : []);
     var filtered = report.tests.filter(function (tc) {
-      if (state.outcomeFilter !== 'all' && tc.outcome !== state.outcomeFilter) return false;
+      if (state.outcomeFilter === 'new_flaky') {
+        if (!newFlakySet.has(tc.testKey)) return false;
+      } else if (state.outcomeFilter !== 'all' && tc.outcome !== state.outcomeFilter) {
+        return false;
+      }
+      if (signatureTestKeys && !signatureTestKeys.has(tc.testKey)) return false;
       if (state.projectFilter !== 'all' && tc.projectName !== state.projectFilter) return false;
       if (q) {
         var hay = (tc.fullTitle + ' ' + tc.file + ' ' + tc.projectName + ' ' + (tc.primaryErrorSummary || '')).toLowerCase();
