@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+test-results/
+playwright-report/
+tmp/
+.env
+.env.*
+*.log
