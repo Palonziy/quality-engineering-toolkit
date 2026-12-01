@@ -154,6 +154,8 @@ Pass `-` as `<report-path>` in `analyze` to read the Playwright JSON report from
 | `-o, --output <path>`           | `stdout`      | Write formatted report to a file instead of `stdout`                                    |
 | `--overwrite`                   | `false`       | Allow replacing an existing `--output` file (never overwrites input)                    |
 | `-b, --baseline <path>`         | _unset_       | Compare against a baseline `pw-flake` report, Playwright JSON, or quarantine file       |
+| `--history <path>`              | _unset_       | Update and read a persistent multi-run flake history JSON file (`topChronicFlakyTests`) |
+| `--history-limit <runs>`        | `30`          | Maximum number of recent runs retained in the history file (`1`–`1000`)                 |
 | `--max-flaky-rate <percent>`    | _unset_       | Quality gate: fail with exit code `2` if flaky rate (`0`–`100`) exceeds threshold       |
 | `--max-flaky-count <count>`     | _unset_       | Quality gate: fail with exit code `2` if flaky test count exceeds integer               |
 | `--max-new-flaky-count <count>` | _unset_       | Quality gate: fail with exit code `2` if new flaky tests vs `--baseline` exceed integer |
@@ -273,14 +275,17 @@ Normal analysis exits `0` even when flaky or failing tests are detected. Non-zer
 
 - name: Analyze Playwright reliability
   if: always()
-  uses: Palonziy/playwright-flake-analyzer@main
+  uses: Palonziy/playwright-flake-analyzer@v0.1.0
   with:
     report-path: test-results/report.json
     max-flaky-rate: '2'
     fail-on-interrupted: 'true'
     post-summary: 'true'
     emit-annotations: 'true'
+    pr-comment: 'true'
 ```
+
+_(Set `permissions: pull-requests: write` on the job if `pr-comment: 'true'` is enabled.)_
 
 ### Direct CLI Usage
 

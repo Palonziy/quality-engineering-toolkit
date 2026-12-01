@@ -135,6 +135,23 @@ export function renderTerminalReport(
     lines.push('');
   }
 
+  if (report.history) {
+    lines.push(palette.bold('Historical Flake Trends'));
+    lines.push(divider);
+    lines.push(padRow('History file:', report.history.historySource));
+    lines.push(padRow('Recorded runs:', String(report.history.totalRunsRecorded)));
+    if (report.history.topChronicFlakyTests.length > 0) {
+      report.history.topChronicFlakyTests.slice(0, 5).forEach((entry, idx) => {
+        lines.push(
+          `  ${String(idx + 1)}. [${String(entry.flakyRuns)}/${String(entry.runs)} runs = ${entry.flakyRateAcrossRunsPercent.toFixed(1)}%] ${entry.fullTitle} (${entry.projectName})`,
+        );
+      });
+    } else {
+      lines.push('  No chronic flaky tests recorded across history.');
+    }
+    lines.push('');
+  }
+
   const newFlakySet = new Set(report.baseline?.newFlakyTestKeys ?? []);
   const knownFlakySet = new Set(report.baseline?.knownFlakyTestKeys ?? []);
 

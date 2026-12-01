@@ -135,6 +135,35 @@ export interface BaselineComparison {
   newFailedTestKeys: string[];
 }
 
+export interface ChronicFlakyTestTrend {
+  fingerprint: string;
+  fullTitle: string;
+  file: string;
+  projectName: string;
+  runs: number;
+  flakyRuns: number;
+  failedRuns: number;
+  flakyRateAcrossRunsPercent: number;
+  lastOutcome: LogicalTestOutcome;
+}
+
+export interface HistoryRunSummary {
+  recordedAt: string;
+  flakyRatePercent: number;
+  failureRatePercent: number;
+  executedLogicalTests: number;
+  flakyTests: number;
+  failedTests: number;
+  wastedRetryDurationMs: number;
+}
+
+export interface HistoryTrendSummary {
+  historySource: string;
+  totalRunsRecorded: number;
+  topChronicFlakyTests: ChronicFlakyTestTrend[];
+  recentRuns: HistoryRunSummary[];
+}
+
 export interface ReliabilityMetrics {
   totalLogicalTests: number;
   executedLogicalTests: number;
@@ -221,6 +250,7 @@ export interface AnalysisReport {
   slowestTests: SlowTestEntry[];
   errorGroups: ErrorGroupSummary[];
   baseline?: BaselineComparison;
+  history?: HistoryTrendSummary;
   tests: AnalyzedTestCase[];
   warnings: string[];
   qualityGate: QualityGateResult;

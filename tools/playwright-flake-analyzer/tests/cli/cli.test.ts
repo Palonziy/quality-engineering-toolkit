@@ -136,6 +136,31 @@ describe('CLI behavior and exit codes', () => {
     expect(parsed.baseline.newFlakyCount).toBe(0);
   });
 
+  it('updates and reports --history across runs in JSON and Markdown formats', async () => {
+    const histPath = path.join(tempDir, 'history.json');
+    const run1 = await invokeInMemory([
+      'analyze',
+      fixturePath,
+      '--format',
+      'json',
+      '--history',
+      histPath,
+    ]);
+    expect(run1.exitCode).toBe(EXIT_CODES.SUCCESS);
+
+    const run2 = await invokeInMemory([
+      'analyze',
+      fixturePath,
+      '--format',
+      'markdown',
+      '--history',
+      histPath,
+    ]);
+    expect(run2.exitCode).toBe(EXIT_CODES.SUCCESS);
+    expect(run2.stdout).toContain('## Chronic Flaky Tests (History)');
+    expect(run2.stdout).toContain('(2 recorded run(s))');
+  });
+
   it('enforces quality gates, exits with code 2, and prints gate failures to stderr when --output is set', async () => {
     const outJson = path.join(tempDir, 'gate-report.json');
     const failRes = await invokeInMemory([

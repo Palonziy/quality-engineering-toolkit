@@ -9,6 +9,8 @@ const ConfigSchema = z
   .object({
     format: z.enum(['terminal', 'json', 'markdown', 'html', 'github-annotations']).optional(),
     baseline: z.string().min(1).optional(),
+    history: z.string().min(1).optional(),
+    historyLimit: z.number().int().min(1).max(1000).optional(),
     maxFlakyRate: z.number().min(0).max(100).optional(),
     maxFlakyCount: z.number().int().min(0).max(1_000_000).optional(),
     maxNewFlakyCount: z.number().int().min(0).max(1_000_000).optional(),

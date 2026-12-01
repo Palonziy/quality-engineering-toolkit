@@ -1035,9 +1035,9 @@ const CLIENT_SCRIPT = `
     grid.appendChild(kpiPanel);
     shell.appendChild(grid);
 
-    // Secondary row: Error signature groups + Slowest tests + Warnings/Global errors
+    // Secondary row: Error signature groups + Slowest tests + History trends + Warnings
     var errorGroups = report.errorGroups || [];
-    if (errorGroups.length > 0 || report.slowestTests.length > 0 || report.warnings.length > 0 || report.input.globalErrors.length > 0) {
+    if (errorGroups.length > 0 || report.slowestTests.length > 0 || report.history || report.warnings.length > 0 || report.input.globalErrors.length > 0) {
       var secGrid = el('section', 'secondary-grid');
 
       if (errorGroups.length > 0) {
@@ -1113,6 +1113,33 @@ const CLIENT_SCRIPT = `
         }
         warnPanel.appendChild(wList);
         secGrid.appendChild(warnPanel);
+      }
+
+      if (report.history && report.history.topChronicFlakyTests.length > 0) {
+        var histPanel = el('div', 'panel');
+        var histHead = el('div', 'panel-header');
+        histHead.appendChild(el('h2', 'panel-title', 'Chronic Flaky Tests (History)'));
+        histHead.appendChild(el('span', 'panel-subtitle mono', report.history.totalRunsRecorded + ' runs'));
+        histPanel.appendChild(histHead);
+        var histList = el('div', 'slow-list');
+        var chronicList = report.history.topChronicFlakyTests.slice(0, 6);
+        for (var ch = 0; ch < chronicList.length; ch++) {
+          var cItem = chronicList[ch];
+          var cRow = el('div', 'slow-row');
+          var cMeta = el('div', 'slow-meta');
+          cMeta.appendChild(el('span', 'slow-title', cItem.fullTitle + ' (' + cItem.projectName + ')'));
+          cMeta.appendChild(el('span', 'mono', cItem.flakyRuns + '/' + cItem.runs + ' (' + cItem.flakyRateAcrossRunsPercent.toFixed(1) + '%)'));
+          cRow.appendChild(cMeta);
+          var cBg = el('div', 'slow-bar-bg');
+          var cFill = el('div', 'slow-bar-fill');
+          cFill.style.width = Math.max(4, Math.min(100, cItem.flakyRateAcrossRunsPercent)).toFixed(1) + '%';
+          cFill.style.background = 'var(--status-flaky)';
+          cBg.appendChild(cFill);
+          cRow.appendChild(cBg);
+          histList.appendChild(cRow);
+        }
+        histPanel.appendChild(histList);
+        secGrid.appendChild(histPanel);
       }
 
       shell.appendChild(secGrid);

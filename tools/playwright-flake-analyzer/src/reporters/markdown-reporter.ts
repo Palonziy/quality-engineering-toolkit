@@ -101,6 +101,25 @@ export function renderMarkdownReport(
     lines.push('');
   }
 
+  if (report.history) {
+    lines.push('## Chronic Flaky Tests (History)');
+    lines.push('');
+    lines.push(
+      `History ledger: ${formatInlineCode(report.history.historySource)} (${String(report.history.totalRunsRecorded)} recorded run(s))`,
+    );
+    lines.push('');
+    if (report.history.topChronicFlakyTests.length > 0) {
+      lines.push('| Test | Project | Flaky Runs | Total Runs | Flake Frequency | Last Outcome |');
+      lines.push('| --- | --- | ---: | ---: | ---: | --- |');
+      for (const item of report.history.topChronicFlakyTests) {
+        lines.push(
+          `| ${escapeMdText(item.fullTitle)} | ${escapeMdText(item.projectName)} | ${String(item.flakyRuns)} | ${String(item.runs)} | ${item.flakyRateAcrossRunsPercent.toFixed(1)}% | ${formatInlineCode(item.lastOutcome)} |`,
+        );
+      }
+      lines.push('');
+    }
+  }
+
   const newFlakySet = new Set(report.baseline?.newFlakyTestKeys ?? []);
   const knownFlakySet = new Set(report.baseline?.knownFlakyTestKeys ?? []);
 

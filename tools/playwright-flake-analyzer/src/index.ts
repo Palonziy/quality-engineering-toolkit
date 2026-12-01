@@ -1,4 +1,17 @@
 export {
+  DEFAULT_HISTORY_LIMIT,
+  applyAndPersistHistory,
+  loadHistoryFile,
+  updateHistoryWithReport,
+} from './analyzer/history.js';
+export type { FlakeHistoryFile } from './analyzer/history.js';
+export {
+  PR_COMMENT_MARKER,
+  extractPullRequestNumber,
+  upsertPullRequestComment,
+} from './github/pr-comment.js';
+export type { PrCommentParams, PrCommentResult } from './github/pr-comment.js';
+export {
   TOOL_VERSION,
   analyzeNormalizedReport,
   analyzePlaywrightReport,
@@ -24,7 +37,10 @@ export type {
   AnalyzedTestCase,
   AttemptStatus,
   BaselineComparison,
+  ChronicFlakyTestTrend,
   ErrorGroupSummary,
+  HistoryRunSummary,
+  HistoryTrendSummary,
   LogicalTestOutcome,
   LogicalTestSubStatus,
   NormalizedAttempt,

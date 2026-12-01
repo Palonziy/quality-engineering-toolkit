@@ -1,6 +1,7 @@
 import { Command, CommanderError } from 'commander';
 import { TOOL_VERSION, analyzePlaywrightReport } from '../analyzer/analyze.js';
 import { DEFAULT_SLOW_LIMIT } from '../analyzer/metrics.js';
+import { DEFAULT_HISTORY_LIMIT, applyAndPersistHistory } from '../analyzer/history.js';
 import { AnalyzerError, CliUsageError } from '../domain/errors.js';
 import type { QualityGateConfig } from '../domain/types.js';
 import {
@@ -28,6 +29,8 @@ export interface AnalyzeCliOptions {
   output?: string;
   overwrite: boolean;
   baseline?: string;
+  history?: string;
+  historyLimit: number;
   maxFlakyRate?: number;
   maxFlakyCount?: number;
   maxNewFlakyCount?: number;
@@ -60,6 +63,8 @@ interface RawCommanderOptions {
   output?: string;
   overwrite?: boolean;
   baseline?: string;
+  history?: string;
+  historyLimit?: string;
   maxFlakyRate?: string;
   maxFlakyCount?: string;
   maxNewFlakyCount?: string;
@@ -210,9 +215,18 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
     ? Boolean(rawOpts.failOnInconclusive)
     : (config.failOnInconclusive ?? false);
 
+  const historyLimit = isCliSource(cmd, 'historyLimit')
+    ? parseNonNegativeInt(
+        rawOpts.historyLimit ?? String(DEFAULT_HISTORY_LIMIT),
+        '--history-limit',
+        1000,
+      )
+    : (config.historyLimit ?? DEFAULT_HISTORY_LIMIT);
+
   const merged: AnalyzeCliOptions = {
     format,
     overwrite: Boolean(rawOpts.overwrite),
+    historyLimit: historyLimit > 0 ? historyLimit : DEFAULT_HISTORY_LIMIT,
     failOnInterrupted,
     failOnInconclusive,
     slowLimit,
@@ -233,6 +247,11 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   const baselinePath = isCliSource(cmd, 'baseline') ? rawOpts.baseline : config.baseline;
   if (typeof baselinePath === 'string') {
     merged.baseline = baselinePath;
+  }
+
+  const historyPath = isCliSource(cmd, 'history') ? rawOpts.history : config.history;
+  if (typeof historyPath === 'string') {
+    merged.history = historyPath;
   }
 
   if (rawOpts.maxFlakyRate !== undefined) {
@@ -320,6 +339,13 @@ export function executeAnalyzeCommand(
     ...(baselineSource !== undefined ? { baselineSource } : {}),
   });
 
+  if (options.history !== undefined) {
+    report.history = applyAndPersistHistory(options.history, report, {
+      historyLimit: options.historyLimit,
+      inputResolvedPath: loaded.resolvedPath,
+    });
+  }
+
   let rendered: string;
   switch (options.format) {
     case 'json':
@@ -405,6 +431,12 @@ export function createCliProgram(io: CliIo): {
     .option('-o, --output <path>', 'Write output to file instead of stdout')
     .option('--overwrite', 'Allow overwriting an existing output file', false)
     .option('-b, --baseline <path>', 'Compare against a baseline report or quarantine JSON file')
+    .option('--history <path>', 'Update and read a persistent multi-run flake history JSON file')
+    .option(
+      '--history-limit <runs>',
+      'Maximum number of recent runs retained in the history file',
+      String(DEFAULT_HISTORY_LIMIT),
+    )
     .option(
       '--max-flaky-rate <percent>',
       'Fail with exit code 2 if flaky rate percentage exceeds this value (0-100)',
@@ -482,6 +514,12 @@ export function createCliProgram(io: CliIo): {
     .option('-c, --config <path>', 'Path to .pwflakerc.json or pw-flake.config.json')
     .option('-p, --port <port>', 'Port on 127.0.0.1 to listen on (0 for random)', '4173')
     .option('-b, --baseline <path>', 'Compare against a baseline report or quarantine JSON file')
+    .option('--history <path>', 'Update and read a persistent multi-run flake history JSON file')
+    .option(
+      '--history-limit <runs>',
+      'Maximum number of recent runs retained in the history file',
+      String(DEFAULT_HISTORY_LIMIT),
+    )
     .option('--max-flaky-rate <percent>', 'Quality gate threshold (0-100)')
     .option('--max-flaky-count <count>', 'Quality gate flaky count integer')
     .option('--max-new-flaky-count <count>', 'Quality gate new flaky count integer')
