@@ -1,0 +1,73 @@
+{
+  "name": "playwright-flake-analyzer",
+  "version": "0.1.0",
+  "description": "Analyze Playwright JSON execution reports to detect flaky tests hidden by retries, separate persistent failures, calculate reliability metrics, and enforce CI quality gates.",
+  "keywords": [
+    "playwright",
+    "flaky-tests",
+    "test-reliability",
+    "sdet",
+    "qa",
+    "ci",
+    "cli",
+    "testing"
+  ],
+  "license": "MIT",
+  "author": "Quality Engineering Toolkit Contributors",
+  "homepage": "https://github.com/Palonziy/playwright-flake-analyzer#readme",
+  "bugs": {
+    "url": "https://github.com/Palonziy/playwright-flake-analyzer/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Palonziy/playwright-flake-analyzer.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "pw-flake": "./dist/cli/bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^24.19.4",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}

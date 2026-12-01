@@ -1,0 +1,1242 @@
+{
+  "config": {
+    "argv": [
+      "node",
+      "/workspace/playwright-flake-analyzer\\node_modules\\@playwright\\test\\cli.js",
+      "test",
+      "--config",
+      "playwright.config.mjs"
+    ],
+    "configFile": "/workspace/synthetic-playwright-suite\\playwright.config.mjs",
+    "rootDir": "/workspace/synthetic-playwright-suite/tests",
+    "failOnFlakyTests": false,
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": null,
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {
+      "actualWorkers": 2
+    },
+    "preserveOutput": "always",
+    "projects": [
+      {
+        "outputDir": "/workspace/synthetic-playwright-suite/test-results",
+        "repeatEach": 1,
+        "retries": 2,
+        "metadata": {
+          "actualWorkers": 2
+        },
+        "id": "chromium",
+        "name": "chromium",
+        "testDir": "/workspace/synthetic-playwright-suite/tests",
+        "testIgnore": [],
+        "testMatch": ["**/*.spec.mjs"],
+        "timeout": 30000
+      },
+      {
+        "outputDir": "/workspace/synthetic-playwright-suite/test-results",
+        "repeatEach": 1,
+        "retries": 2,
+        "metadata": {
+          "actualWorkers": 2
+        },
+        "id": "firefox",
+        "name": "firefox",
+        "testDir": "/workspace/synthetic-playwright-suite/tests",
+        "testIgnore": [],
+        "testMatch": ["**/*.spec.mjs"],
+        "timeout": 30000
+      }
+    ],
+    "filteredProjects": [
+      {
+        "grep": {},
+        "grepInvert": null,
+        "outputDir": "/workspace/synthetic-playwright-suite\\test-results",
+        "repeatEach": 1,
+        "retries": 2,
+        "metadata": {
+          "actualWorkers": 2
+        },
+        "name": "chromium",
+        "testDir": "/workspace/synthetic-playwright-suite\\tests",
+        "snapshotDir": "/workspace/synthetic-playwright-suite\\tests",
+        "testIgnore": [],
+        "testMatch": "**/*.spec.mjs",
+        "timeout": 30000,
+        "use": {},
+        "dependencies": [],
+        "ignoreSnapshots": false,
+        "__projectId": "chromium"
+      },
+      {
+        "grep": {},
+        "grepInvert": null,
+        "outputDir": "/workspace/synthetic-playwright-suite\\test-results",
+        "repeatEach": 1,
+        "retries": 2,
+        "metadata": {
+          "actualWorkers": 2
+        },
+        "name": "firefox",
+        "testDir": "/workspace/synthetic-playwright-suite\\tests",
+        "snapshotDir": "/workspace/synthetic-playwright-suite\\tests",
+        "testIgnore": [],
+        "testMatch": "**/*.spec.mjs",
+        "timeout": 30000,
+        "use": {},
+        "dependencies": [],
+        "ignoreSnapshots": false,
+        "__projectId": "firefox"
+      }
+    ],
+    "quiet": false,
+    "reporter": [
+      [
+        "json",
+        {
+          "outputFile": "raw-report.json"
+        }
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "default",
+    "updateSourceMethod": "patch",
+    "version": "1.65.1",
+    "workers": 2,
+    "webServer": null
+  },
+  "suites": [
+    {
+      "title": "auth.spec.mjs",
+      "file": "auth.spec.mjs",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "authenticates user on first attempt",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 6,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.221Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 9,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 4,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:07.885Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "1f50ee19a51b9ac9cbf9-e6af4c08523823866f44",
+          "file": "auth.spec.mjs",
+          "line": 3,
+          "column": 1
+        },
+        {
+          "title": "retries intermittent token refresh and passes",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 1,
+                  "error": {
+                    "message": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123",
+                    "stack": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:9:11",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 11,
+                      "line": 9
+                    },
+                    "snippet": " \u001b[90m  7 |\u001b[39m test(\u001b[32m'retries intermittent token refresh and passes'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m ({}\u001b[33m,\u001b[39m testInfo) \u001b[33m=>\u001b[39m {\n \u001b[90m  8 |\u001b[39m   \u001b[36mif\u001b[39m (testInfo\u001b[33m.\u001b[39mretry \u001b[33m===\u001b[39m \u001b[35m0\u001b[39m) {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m  9 |\u001b[39m     \u001b[36mthrow\u001b[39m \u001b[36mnew\u001b[39m \u001b[33mError\u001b[39m(\u001b[32m'Request failed against https://api.example.test/auth?access_token=demo_secret_123'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m           \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 10 |\u001b[39m   }\n \u001b[90m 11 |\u001b[39m   expect(\u001b[36mtrue\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[36mtrue\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m 12 |\u001b[39m })\u001b[33m;\u001b[39m"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 11,
+                        "line": 9
+                      },
+                      "message": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123\n\n   7 | test('retries intermittent token refresh and passes', async ({}, testInfo) => {\n   8 |   if (testInfo.retry === 0) {\n>  9 |     throw new Error('Request failed against https://api.example.test/auth?access_token=demo_secret_123');\n     |           ^\n  10 |   }\n  11 |   expect(true).toBe(true);\n  12 | });\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:9:11"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.269Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-retries-intermittent-token-refresh-and-passes-chromium\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 11,
+                    "line": 9
+                  }
+                },
+                {
+                  "workerIndex": 3,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 6,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:06.657Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "flaky"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 9,
+                  "parallelIndex": 1,
+                  "status": "failed",
+                  "duration": 1,
+                  "error": {
+                    "message": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123",
+                    "stack": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:9:11",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 11,
+                      "line": 9
+                    },
+                    "snippet": " \u001b[90m  7 |\u001b[39m test(\u001b[32m'retries intermittent token refresh and passes'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m ({}\u001b[33m,\u001b[39m testInfo) \u001b[33m=>\u001b[39m {\n \u001b[90m  8 |\u001b[39m   \u001b[36mif\u001b[39m (testInfo\u001b[33m.\u001b[39mretry \u001b[33m===\u001b[39m \u001b[35m0\u001b[39m) {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m  9 |\u001b[39m     \u001b[36mthrow\u001b[39m \u001b[36mnew\u001b[39m \u001b[33mError\u001b[39m(\u001b[32m'Request failed against https://api.example.test/auth?access_token=demo_secret_123'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m           \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 10 |\u001b[39m   }\n \u001b[90m 11 |\u001b[39m   expect(\u001b[36mtrue\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[36mtrue\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m 12 |\u001b[39m })\u001b[33m;\u001b[39m"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 11,
+                        "line": 9
+                      },
+                      "message": "Error: Request failed against https://api.example.test/auth?access_token=demo_secret_123\n\n   7 | test('retries intermittent token refresh and passes', async ({}, testInfo) => {\n   8 |   if (testInfo.retry === 0) {\n>  9 |     throw new Error('Request failed against https://api.example.test/auth?access_token=demo_secret_123');\n     |           ^\n  10 |   }\n  11 |   expect(true).toBe(true);\n  12 | });\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:9:11"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:07.918Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-retries-intermittent-token-refresh-and-passes-firefox\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 11,
+                    "line": 9
+                  }
+                },
+                {
+                  "workerIndex": 11,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 5,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:08.299Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "flaky"
+            }
+          ],
+          "id": "1f50ee19a51b9ac9cbf9-1f090bb7e22f4984260f",
+          "file": "auth.spec.mjs",
+          "line": 7,
+          "column": 1
+        },
+        {
+          "title": "persists failure across all retries",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 3,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 3,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.690Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-chromium\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                },
+                {
+                  "workerIndex": 5,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 9,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:07.078Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-chromium-retry1\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                },
+                {
+                  "workerIndex": 7,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 9,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 2,
+                  "startTime": "2026-12-01T09:35:07.460Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-chromium-retry2\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                }
+              ],
+              "status": "unexpected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 11,
+                  "parallelIndex": 1,
+                  "status": "failed",
+                  "duration": 4,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:08.334Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-firefox\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                },
+                {
+                  "workerIndex": 13,
+                  "parallelIndex": 1,
+                  "status": "failed",
+                  "duration": 8,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:08.706Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-firefox-retry1\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                },
+                {
+                  "workerIndex": 15,
+                  "parallelIndex": 1,
+                  "status": "failed",
+                  "duration": 9,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                      "column": 19,
+                      "line": 15
+                    },
+                    "snippet": " \u001b[90m 13 |\u001b[39m\n \u001b[90m 14 |\u001b[39m test(\u001b[32m'persists failure across all retries'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m 15 |\u001b[39m   expect(\u001b[32m'ready'\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[32m'error'\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m                   \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 16 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 17 |\u001b[39m\n \u001b[90m 18 |\u001b[39m test(\u001b[32m'認証チェック — ユーザー登録'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                        "column": 19,
+                        "line": 15
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"error\"\u001b[39m\nReceived: \u001b[31m\"ready\"\u001b[39m\n\n  13 |\n  14 | test('persists failure across all retries', async () => {\n> 15 |   expect('ready').toBe('error');\n     |                   ^\n  16 | });\n  17 |\n  18 | test('認証チェック — ユーザー登録', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs:15:19"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 2,
+                  "startTime": "2026-12-01T09:35:09.125Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\auth-persists-failure-across-all-retries-firefox-retry2\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\auth.spec.mjs",
+                    "column": 19,
+                    "line": 15
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "1f50ee19a51b9ac9cbf9-5859e09b80c39ef3e98c",
+          "file": "auth.spec.mjs",
+          "line": 14,
+          "column": 1
+        },
+        {
+          "title": "認証チェック — ユーザー登録",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 8,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:07.841Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 17,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 7,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:09.496Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "1f50ee19a51b9ac9cbf9-f90225160fec204da913",
+          "file": "auth.spec.mjs",
+          "line": 18,
+          "column": 1
+        }
+      ]
+    },
+    {
+      "title": "checkout.spec.mjs",
+      "file": "checkout.spec.mjs",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "skips legacy payment provider",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "skip",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 3,
+                    "column": 6
+                  }
+                }
+              ],
+              "expectedStatus": "skipped",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 1,
+                  "parallelIndex": 1,
+                  "status": "skipped",
+                  "duration": 0,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.207Z",
+                  "annotations": [
+                    {
+                      "type": "skip",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 3,
+                        "column": 6
+                      }
+                    }
+                  ],
+                  "attachments": []
+                }
+              ],
+              "status": "skipped"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "skip",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 3,
+                    "column": 6
+                  }
+                }
+              ],
+              "expectedStatus": "skipped",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 10,
+                  "parallelIndex": 0,
+                  "status": "skipped",
+                  "duration": 0,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:08.215Z",
+                  "annotations": [
+                    {
+                      "type": "skip",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 3,
+                        "column": 6
+                      }
+                    }
+                  ],
+                  "attachments": []
+                }
+              ],
+              "status": "skipped"
+            }
+          ],
+          "id": "29b720a9ac74378ae6c8-0eb71fc4eec58400732e",
+          "file": "checkout.spec.mjs",
+          "line": 3,
+          "column": 6
+        },
+        {
+          "title": "tracks known failing discount rule",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "fail",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 8,
+                    "column": 8
+                  }
+                }
+              ],
+              "expectedStatus": "failed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 1,
+                  "parallelIndex": 1,
+                  "status": "failed",
+                  "duration": 13,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs:9:14",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                      "column": 14,
+                      "line": 9
+                    },
+                    "snippet": " \u001b[90m  7 |\u001b[39m test(\u001b[32m'tracks known failing discount rule'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n \u001b[90m  8 |\u001b[39m   test\u001b[33m.\u001b[39mfail()\u001b[33m;\u001b[39m\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m  9 |\u001b[39m   expect(\u001b[35m10\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[35m20\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m              \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 10 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 11 |\u001b[39m\n \u001b[90m 12 |\u001b[39m test(\u001b[32m'flags stale expected failure that now passes'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "column": 14,
+                        "line": 9
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m\n\n   7 | test('tracks known failing discount rule', async () => {\n   8 |   test.fail();\n>  9 |   expect(10).toBe(20);\n     |              ^\n  10 | });\n  11 |\n  12 | test('flags stale expected failure that now passes', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs:9:14"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.208Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 8,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\checkout-tracks-known-failing-discount-rule-chromium\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "column": 14,
+                    "line": 9
+                  }
+                }
+              ],
+              "status": "expected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "fail",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 8,
+                    "column": 8
+                  }
+                }
+              ],
+              "expectedStatus": "failed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 10,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 6,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m\n    at /workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs:9:14",
+                    "location": {
+                      "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                      "column": 14,
+                      "line": 9
+                    },
+                    "snippet": " \u001b[90m  7 |\u001b[39m test(\u001b[32m'tracks known failing discount rule'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {\n \u001b[90m  8 |\u001b[39m   test\u001b[33m.\u001b[39mfail()\u001b[33m;\u001b[39m\n\u001b[31m\u001b[1m>\u001b[22m\u001b[39m\u001b[90m  9 |\u001b[39m   expect(\u001b[35m10\u001b[39m)\u001b[33m.\u001b[39mtoBe(\u001b[35m20\u001b[39m)\u001b[33m;\u001b[39m\n \u001b[90m    |\u001b[39m              \u001b[31m\u001b[1m^\u001b[22m\u001b[39m\n \u001b[90m 10 |\u001b[39m })\u001b[33m;\u001b[39m\n \u001b[90m 11 |\u001b[39m\n \u001b[90m 12 |\u001b[39m test(\u001b[32m'flags stale expected failure that now passes'\u001b[39m\u001b[33m,\u001b[39m \u001b[36masync\u001b[39m () \u001b[33m=>\u001b[39m {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "column": 14,
+                        "line": 9
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m20\u001b[39m\nReceived: \u001b[31m10\u001b[39m\n\n   7 | test('tracks known failing discount rule', async () => {\n   8 |   test.fail();\n>  9 |   expect(10).toBe(20);\n     |              ^\n  10 | });\n  11 |\n  12 | test('flags stale expected failure that now passes', async () => {\n    at /workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs:9:14"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:08.216Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 8,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/workspace/synthetic-playwright-suite\\test-results\\checkout-tracks-known-failing-discount-rule-firefox\\error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "column": 14,
+                    "line": 9
+                  }
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "29b720a9ac74378ae6c8-bd2f1d01d4c99e4a7ca2",
+          "file": "checkout.spec.mjs",
+          "line": 7,
+          "column": 1
+        },
+        {
+          "title": "flags stale expected failure that now passes",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "fail",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 13,
+                    "column": 8
+                  }
+                }
+              ],
+              "expectedStatus": "failed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 1,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 1,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:06.262Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                },
+                {
+                  "workerIndex": 2,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 5,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:06.645Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                },
+                {
+                  "workerIndex": 4,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 5,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 2,
+                  "startTime": "2026-12-01T09:35:07.054Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                }
+              ],
+              "status": "unexpected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [
+                {
+                  "type": "fail",
+                  "location": {
+                    "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                    "line": 13,
+                    "column": 8
+                  }
+                }
+              ],
+              "expectedStatus": "failed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 10,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 1,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:08.256Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                },
+                {
+                  "workerIndex": 12,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 6,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 1,
+                  "startTime": "2026-12-01T09:35:08.624Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                },
+                {
+                  "workerIndex": 14,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 2,
+                  "startTime": "2026-12-01T09:35:09.029Z",
+                  "annotations": [
+                    {
+                      "type": "fail",
+                      "location": {
+                        "file": "/workspace/synthetic-playwright-suite\\tests\\checkout.spec.mjs",
+                        "line": 13,
+                        "column": 8
+                      }
+                    }
+                  ],
+                  "attachments": []
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "29b720a9ac74378ae6c8-14e1fb58fec4b28b5a88",
+          "file": "checkout.spec.mjs",
+          "line": 12,
+          "column": 1
+        },
+        {
+          "title": "renders line items",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 6,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 1,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:07.530Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            },
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "firefox",
+              "projectName": "firefox",
+              "results": [
+                {
+                  "workerIndex": 16,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 1,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-01T09:35:09.503Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "29b720a9ac74378ae6c8-01152f2c85a303b263b3",
+          "file": "checkout.spec.mjs",
+          "line": 24,
+          "column": 1
+        }
+      ],
+      "suites": [
+        {
+          "title": "cart summary",
+          "file": "checkout.spec.mjs",
+          "line": 17,
+          "column": 6,
+          "specs": [
+            {
+              "title": "renders line items",
+              "ok": true,
+              "tags": [],
+              "tests": [
+                {
+                  "timeout": 30000,
+                  "annotations": [],
+                  "expectedStatus": "passed",
+                  "projectId": "chromium",
+                  "projectName": "chromium",
+                  "results": [
+                    {
+                      "workerIndex": 6,
+                      "parallelIndex": 1,
+                      "status": "passed",
+                      "duration": 69,
+                      "errors": [],
+                      "stdout": [],
+                      "stderr": [],
+                      "retry": 0,
+                      "startTime": "2026-12-01T09:35:07.432Z",
+                      "annotations": [],
+                      "attachments": []
+                    }
+                  ],
+                  "status": "expected"
+                },
+                {
+                  "timeout": 30000,
+                  "annotations": [],
+                  "expectedStatus": "passed",
+                  "projectId": "firefox",
+                  "projectName": "firefox",
+                  "results": [
+                    {
+                      "workerIndex": 16,
+                      "parallelIndex": 0,
+                      "status": "passed",
+                      "duration": 77,
+                      "errors": [],
+                      "stdout": [],
+                      "stderr": [],
+                      "retry": 0,
+                      "startTime": "2026-12-01T09:35:09.397Z",
+                      "annotations": [],
+                      "attachments": []
+                    }
+                  ],
+                  "status": "expected"
+                }
+              ],
+              "id": "29b720a9ac74378ae6c8-f486fdfd19c9bdcff3dd",
+              "file": "checkout.spec.mjs",
+              "line": 18,
+              "column": 3
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "startTime": "2026-12-01T09:35:05.767Z",
+    "duration": 3783.2390000000005,
+    "expected": 10,
+    "skipped": 2,
+    "unexpected": 4,
+    "flaky": 2
+  }
+}

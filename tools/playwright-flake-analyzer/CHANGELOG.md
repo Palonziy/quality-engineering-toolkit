@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to `playwright-flake-analyzer` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-01
+
+### Added
+
+- `pw-flake analyze <report-path|->` CLI for local analysis of native Playwright JSON execution reports (file or `stdin` pipe), with `--project` and `--tag` filtering and `analyzeNormalizedReport` library API.
+- Deterministic test case normalization preserving distinct identities across files (cross-platform Windows/POSIX paths), nested suites, projects, and `--repeat-each` executions.
+- Attempt-level classification separating `passed`, `flaky` (including dynamic `test.skip()` on retry), `failed` (`persistent_failure` and `unexpected_pass`), `expected_failure`, `skipped` (`explicit_skip` and `cascade_skip`), `interrupted` (`execution_interrupted` and `not_executed`), and `inconclusive` outcomes.
+- Reliability metrics engine calculating flaky rate, failure rate, pass rate, attempt counts, retry counts, average test duration, executed duration, wasted retry duration, and slowest test rankings.
+- Terminal, versioned JSON (`schemaVersion: "1.0.0"`), GitHub-flavored Markdown, and self-contained interactive HTML (`--format html`) output formatters with `--max-display` section capping and XSS/HTML/Markdown-safe escaping.
+- Localhost-only (`127.0.0.1`) live-reloading dashboard server (`pw-flake serve <report-path>`) using Server-Sent Events (`/events`) to refresh automatically when Playwright updates the report file.
+- Configurable CI quality gates (`--max-flaky-rate`, `--max-flaky-count`, `--max-failure-rate`, `--max-failed-count`, `--fail-on-interrupted`, `--fail-on-inconclusive`) with deterministic exit codes (`0`–`5`).
+- Local-first privacy safeguards: input size guard, atomic output writing, case-insensitive input-file and dangling-symlink protection (`--overwrite` required to replace existing files), full C0/C1 ANSI escape stripping across all report identifiers, and conservative default redaction of common credential patterns in error summaries.
