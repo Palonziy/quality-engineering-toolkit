@@ -24,18 +24,19 @@ Over time, silent retries create compounding engineering problems:
 
 `pw-flake` analyzes the native JSON output produced by Playwright's built-in `json` reporter and separates **logical test cases** from **execution attempts**:
 
-- Inspects `expectedStatus` and every attempt in `results[]` rather than conflating retries with independent tests.
+- Distills `expectedStatus`, every attempt in `results[]`, retry durations, and normalized error signatures rather than conflating retries with independent tests.
 - Distinguishes first-attempt passes, retry-recovered flaky tests, persistent failures, stale `test.fail()` unexpected passes, expected failures, explicit vs. cascade skips, interrupted/aborted runs, and inconclusive entries.
 - Preserves distinct test identities across files, nested `describe` suites, multiple projects, and `--repeat-each` executions.
-- Produces clean terminal summaries, versioned JSON (`schemaVersion: "1.0.0"`), and GitHub-flavored Markdown reports.
-- Evaluates optional CI quality gates with deterministic process exit codes.
+- Produces terminal summaries, versioned JSON (`schemaVersion: "1.1.0"`), GitHub-flavored Markdown reports, GitHub Actions annotations + sticky PR comments, self-contained interactive HTML reports, and a live-reloading local dashboard (`pw-flake serve`).
+- Tracks baseline/quarantine regressions (`--baseline`), multi-run chronic flake trends (`--history`), and deterministic CI quality gate exit codes.
 
 ## Key Features
 
-- **100% local & deterministic:** Zero outbound network calls, zero telemetry, zero LLM guessing.
+- **Local-first & deterministic:** CLI analysis runs offline with zero telemetry and zero LLM guessing (the GitHub Action only calls the GitHub REST API when `pr-comment: 'true'` is explicitly enabled).
 - **Accurate Playwright semantics:** Handles `expectedStatus`, `test.fail()`, `test.skip()`, `test.fixme()`, serial cascade skips, `--repeat-each`, multi-project matrices, and aborted runs (`--max-failures`).
-- **Three output formats:** Terminal (TTY-aware, respects `NO_COLOR`), deterministic JSON, and self-contained Markdown.
-- **Configurable CI quality gates:** Enforce `--max-flaky-rate`, `--max-flaky-count`, `--max-failure-rate`, `--max-failed-count`, `--fail-on-interrupted`, and `--fail-on-inconclusive`.
+- **Five output formats + live dashboard:** Terminal (TTY-aware, respects `NO_COLOR`), versioned JSON (`1.1.0`), GitHub-flavored Markdown, GitHub Actions inline annotations, self-contained interactive HTML, and a localhost live-reload server (`pw-flake serve`).
+- **Diagnostics & history:** Error signature grouping (`errorGroups`), baseline/quarantine diffing (`--baseline`), and multi-run chronic flake tracking (`--history`, `--history-limit`).
+- **Configurable CI quality gates:** Enforce `--max-flaky-rate`, `--max-flaky-count`, `--max-new-flaky-count`, `--max-new-flaky-rate`, `--max-failure-rate`, `--max-failed-count`, `--fail-on-interrupted`, and `--fail-on-inconclusive`.
 - **Privacy & safety defaults:** Input file size limits, safe output handling (never overwrites input or existing files unless `--overwrite` is passed), ANSI escape stripping, and conservative redaction of common credential patterns in error summaries.
 
 ## Requirements
@@ -211,7 +212,7 @@ _(Excerpt showing summary and reliability metrics; full output continues with Fl
 
 ```text
 PLAYWRIGHT FLAKE ANALYZER
-Report: genuine-playwright-report.json (schema v1.0.0)
+Report: genuine-playwright-report.json (schema v1.1.0)
 Projects: chromium, firefox
 
 Execution Summary
@@ -248,6 +249,7 @@ Top-level properties:
 - `slowestTests`: Top `slowLimit` executed tests ordered descending by total duration
 - `errorGroups`: Aggregated flaky/failed occurrences grouped by normalized error signature
 - `baseline`: Optional baseline/quarantine comparison (`newFlakyCount`, `knownFlakyCount`, `resolvedFlakyCount`, `newFailedCount`, and key lists)
+- `history`: Optional multi-run flake history trend summary (`totalRunsRecorded`, `recentRuns`, `topChronicFlakyTests`)
 - `tests`: Full deterministic list of analyzed logical tests
 - `warnings`: Adapter, global-error, abort, and inconclusive warnings
 - `qualityGate`: `{ configured, passed, checks[] }`
@@ -330,7 +332,7 @@ pw-flake analyze test-results/report.json --baseline .pwflake-quarantine.json --
 
 ## Privacy and Security
 
-- Runs offline with zero telemetry and zero network access.
+- CLI analysis runs offline with zero telemetry and zero network access (the composite GitHub Action only calls the GitHub REST API when `pr-comment: 'true'` is explicitly enabled).
 - Omits raw `stdout`, `stderr`, file attachments, and full stack traces from generated reports.
 - Strips ANSI escape codes and control characters from error summaries to protect terminal rendering.
 - Applies conservative best-effort redaction for common credential patterns (`Bearer`/`Basic` tokens, URL userinfo, sensitive query parameters, and common token prefixes) by default (`--no-redact` disables).
@@ -366,7 +368,7 @@ node tests/fixtures/generate-fixture.mjs
 
 ## Known Limitations
 
-- **Single-report scope:** Analyzes one Playwright JSON execution report at a time; historical multi-run trend aggregation is not included in `0.1.0`.
+- **Local history ledger (no hosted DB):** Multi-run chronic flake trends (`--history`) persist to a local JSON ledger file (which you can cache or store in CI) rather than an external database service.
 - **No automatic root-cause claims:** Reports observed retry patterns, durations, and sanitized error summaries without claiming proven root causes.
 - **No blob/HTML parsing:** Consumes Playwright's native JSON reporter output (`--reporter=json` or `merge-reports --reporter=json`).
 - **In-memory JSON parsing:** Files are size-guarded (`--max-input-mb`, default `50` MB) and parsed with `JSON.parse`; multi-hundred-megabyte reports require raising `--max-input-mb` or streaming support in a future release.
