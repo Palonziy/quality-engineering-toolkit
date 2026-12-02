@@ -9,6 +9,7 @@ import type {
   HistoryTrendSummary,
   LogicalTestOutcome,
 } from '../domain/types.js';
+import { DEFAULT_MAX_INPUT_BYTES } from '../input/file-reader.js';
 import { writeOutputFile } from '../input/file-writer.js';
 import { compareCodeUnits } from './metrics.js';
 
@@ -69,12 +70,28 @@ export function loadHistoryFile(rawHistoryPath: string): FlakeHistoryFile {
   }
 
   const resolved = path.resolve(rawHistoryPath);
-  if (!fs.existsSync(resolved)) {
-    return {
-      schemaVersion: HISTORY_SCHEMA_VERSION,
-      runs: [],
-      tests: {},
-    };
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return {
+        schemaVersion: HISTORY_SCHEMA_VERSION,
+        runs: [],
+        tests: {},
+      };
+    }
+    throw new InputFileError(
+      `Unable to access history file "${rawHistoryPath}": ${(err as Error).message}`,
+    );
+  }
+
+  if (!stats.isFile()) {
+    throw new InputFileError(`History path is not a regular file: "${rawHistoryPath}".`);
+  }
+  if (stats.size > DEFAULT_MAX_INPUT_BYTES) {
+    throw new InputFileError(`History file "${rawHistoryPath}" exceeds the maximum allowed size.`);
   }
 
   let content: string;
@@ -130,35 +147,73 @@ export function updateHistoryWithReport(
 
   const nextTests: FlakeHistoryFile['tests'] = { ...history.tests };
 
+  // Aggregate per-fingerprint within this run so --repeat-each=N records at most 1 run per test.
+  const aggregatedRunTests = new Map<
+    string,
+    { fullTitle: string; file: string; projectName: string; outcome: LogicalTestOutcome }
+  >();
+
   for (const test of report.tests) {
     if (test.outcome === 'skipped' || test.outcome === 'interrupted') {
       continue;
     }
     const fp = makeHistoryFingerprint(test.file, test.fullTitle, test.projectName);
+    const prev = aggregatedRunTests.get(fp);
+    if (!prev) {
+      aggregatedRunTests.set(fp, {
+        fullTitle: test.fullTitle,
+        file: test.file,
+        projectName: test.projectName,
+        outcome: test.outcome,
+      });
+      continue;
+    }
+    // Precedence within a single repeated run: flaky > failed > inconclusive > passed/expected_failure.
+    const nextOutcome: LogicalTestOutcome =
+      prev.outcome === 'flaky' || test.outcome === 'flaky'
+        ? 'flaky'
+        : prev.outcome === 'failed' &&
+            (test.outcome === 'passed' || test.outcome === 'expected_failure')
+          ? 'flaky'
+          : (prev.outcome === 'passed' || prev.outcome === 'expected_failure') &&
+              test.outcome === 'failed'
+            ? 'flaky'
+            : prev.outcome === 'failed' || test.outcome === 'failed'
+              ? 'failed'
+              : prev.outcome === 'inconclusive' || test.outcome === 'inconclusive'
+                ? 'inconclusive'
+                : prev.outcome;
+    aggregatedRunTests.set(fp, {
+      ...prev,
+      outcome: nextOutcome,
+    });
+  }
+
+  for (const [fp, entry] of aggregatedRunTests.entries()) {
     const existing = nextTests[fp] ?? {
       fingerprint: fp,
-      fullTitle: test.fullTitle,
-      file: test.file,
-      projectName: test.projectName,
+      fullTitle: entry.fullTitle,
+      file: entry.file,
+      projectName: entry.projectName,
       runs: 0,
       flakyRuns: 0,
       failedRuns: 0,
       passedRuns: 0,
-      lastOutcome: test.outcome as LogicalTestOutcome,
+      lastOutcome: entry.outcome,
     };
 
     nextTests[fp] = {
       ...existing,
-      fullTitle: test.fullTitle,
-      file: test.file,
-      projectName: test.projectName,
+      fullTitle: entry.fullTitle,
+      file: entry.file,
+      projectName: entry.projectName,
       runs: existing.runs + 1,
-      flakyRuns: existing.flakyRuns + (test.outcome === 'flaky' ? 1 : 0),
-      failedRuns: existing.failedRuns + (test.outcome === 'failed' ? 1 : 0),
+      flakyRuns: existing.flakyRuns + (entry.outcome === 'flaky' ? 1 : 0),
+      failedRuns: existing.failedRuns + (entry.outcome === 'failed' ? 1 : 0),
       passedRuns:
         existing.passedRuns +
-        (test.outcome === 'passed' || test.outcome === 'expected_failure' ? 1 : 0),
-      lastOutcome: test.outcome,
+        (entry.outcome === 'passed' || entry.outcome === 'expected_failure' ? 1 : 0),
+      lastOutcome: entry.outcome,
     };
   }
 

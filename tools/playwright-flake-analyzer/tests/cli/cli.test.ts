@@ -46,7 +46,7 @@ describe('CLI behavior and exit codes', () => {
 
     const verRes = await invokeInMemory(['--version']);
     expect(verRes.exitCode).toBe(EXIT_CODES.SUCCESS);
-    expect(verRes.stdout.trim()).toBe('0.1.0');
+    expect(verRes.stdout.trim()).toBe('0.1.1');
   });
 
   it('analyzes genuine Playwright report in terminal, JSON, and Markdown formats with --quiet and --project filters', async () => {
@@ -191,6 +191,9 @@ describe('CLI behavior and exit codes', () => {
     expect(
       (await invokeInMemory(['analyze', fixturePath, '--max-input-mb', '1000'])).exitCode,
     ).toBe(EXIT_CODES.INVALID_ARGUMENTS);
+    expect((await invokeInMemory(['analyze', fixturePath, '--history-limit', '0'])).exitCode).toBe(
+      EXIT_CODES.INVALID_ARGUMENTS,
+    );
     expect((await invokeInMemory(['analyze', fixturePath, '--unknown-flag'])).exitCode).toBe(
       EXIT_CODES.INVALID_ARGUMENTS,
     );

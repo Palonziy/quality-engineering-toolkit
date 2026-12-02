@@ -37,12 +37,19 @@ const PreviousAnalysisReportSchema = z.object({
   failedTests: z.array(PreviousAnalysisTestSchema).optional(),
 });
 
+interface QuarantineRule {
+  testKey?: string;
+  file?: string;
+  title?: string;
+  project?: string;
+}
+
 interface BaselineIndex {
   flakyKeys: Set<string>;
   flakyFingerprints: Set<string>;
   failedKeys: Set<string>;
   failedFingerprints: Set<string>;
-  quarantinedTitles: Set<string>;
+  quarantineRules: QuarantineRule[];
   flakyTestsList: Array<{ testKey: string; fingerprint: string }>;
 }
 
@@ -58,10 +65,6 @@ function testFingerprint(test: AnalyzedTestCase): string {
   return makeFingerprint(test.file, test.fullTitle, test.projectName);
 }
 
-function testTitleFingerprint(test: AnalyzedTestCase): string {
-  return makeFingerprint(test.file, test.title, test.projectName);
-}
-
 function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
   if (rawBaseline === null || typeof rawBaseline !== 'object' || Array.isArray(rawBaseline)) {
     throw new InputFileError(
@@ -74,7 +77,7 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
     flakyFingerprints: new Set(),
     failedKeys: new Set(),
     failedFingerprints: new Set(),
-    quarantinedTitles: new Set(),
+    quarantineRules: [],
     flakyTestsList: [],
   };
 
@@ -102,19 +105,24 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
       if (typeof entry === 'string') {
         index.flakyKeys.add(entry);
         index.flakyFingerprints.add(entry);
-        index.quarantinedTitles.add(entry);
+        index.quarantineRules.push({ title: entry });
       } else {
+        const rule: QuarantineRule = {};
         if (entry.testKey) {
+          rule.testKey = entry.testKey;
           index.flakyKeys.add(entry.testKey);
         }
-        const file = entry.file ?? '';
+        const file = entry.file ? toPosix(entry.file) : '';
         const title = entry.fullTitle ?? entry.title ?? '';
         const proj = entry.projectName ?? entry.project ?? '';
+        if (file) rule.file = file;
+        if (title) rule.title = title;
+        if (proj) rule.project = proj;
+
         if (file && title && proj) {
-          const fp = makeFingerprint(file, title, proj);
-          index.flakyFingerprints.add(fp);
-        } else if (title) {
-          index.quarantinedTitles.add(title);
+          index.flakyFingerprints.add(makeFingerprint(file, title, proj));
+        } else if (rule.file || rule.title || rule.project) {
+          index.quarantineRules.push(rule);
         }
       }
     }
@@ -145,19 +153,36 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
   );
 }
 
+function matchesQuarantineRule(test: AnalyzedTestCase, rule: QuarantineRule): boolean {
+  if (rule.testKey && rule.testKey === test.testKey) {
+    return true;
+  }
+  const hasFieldSelector = Boolean(rule.file || rule.title || rule.project);
+  if (!hasFieldSelector) {
+    return false;
+  }
+  if (rule.file && toPosix(test.file) !== rule.file) {
+    return false;
+  }
+  if (rule.title && test.fullTitle !== rule.title && test.title !== rule.title) {
+    return false;
+  }
+  if (rule.project && test.projectName !== rule.project && test.projectId !== rule.project) {
+    return false;
+  }
+  return true;
+}
+
 function matchesBaseline(
   test: AnalyzedTestCase,
   keys: Set<string>,
   fingerprints: Set<string>,
-  titles: Set<string>,
+  quarantineRules: QuarantineRule[],
 ): boolean {
-  return (
-    keys.has(test.testKey) ||
-    fingerprints.has(testFingerprint(test)) ||
-    fingerprints.has(testTitleFingerprint(test)) ||
-    titles.has(test.fullTitle) ||
-    titles.has(test.title)
-  );
+  if (keys.has(test.testKey) || fingerprints.has(testFingerprint(test))) {
+    return true;
+  }
+  return quarantineRules.some((rule) => matchesQuarantineRule(test, rule));
 }
 
 export function compareAgainstBaseline(
@@ -179,30 +204,30 @@ export function compareAgainstBaseline(
     currentByFingerprint.set(testFingerprint(test), test);
 
     if (test.outcome === 'flaky') {
-      if (
-        matchesBaseline(test, index.flakyKeys, index.flakyFingerprints, index.quarantinedTitles)
-      ) {
+      if (matchesBaseline(test, index.flakyKeys, index.flakyFingerprints, index.quarantineRules)) {
         knownFlakyTestKeys.push(test.testKey);
       } else {
         newFlakyTestKeys.push(test.testKey);
       }
     } else if (test.outcome === 'failed') {
       if (
-        !matchesBaseline(test, index.failedKeys, index.failedFingerprints, index.quarantinedTitles)
+        !matchesBaseline(test, index.failedKeys, index.failedFingerprints, index.quarantineRules)
       ) {
         newFailedTestKeys.push(test.testKey);
       }
     }
   }
 
-  const resolvedFlakyTestKeys: string[] = [];
+  const resolvedFlakyKeySet = new Set<string>();
   for (const baseFlaky of index.flakyTestsList) {
     const match =
       currentByKey.get(baseFlaky.testKey) ?? currentByFingerprint.get(baseFlaky.fingerprint);
     if (match && (match.outcome === 'passed' || match.outcome === 'expected_failure')) {
-      resolvedFlakyTestKeys.push(match.testKey);
+      resolvedFlakyKeySet.add(match.testKey);
     }
   }
+
+  const resolvedFlakyTestKeys = Array.from(resolvedFlakyKeySet);
 
   return {
     baselineSource,

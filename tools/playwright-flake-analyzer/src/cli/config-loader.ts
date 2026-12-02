@@ -49,14 +49,26 @@ export function loadCliConfig(
       throw new CliUsageError('Config path must not be empty or contain null bytes.');
     }
     const resolved = path.resolve(cwd, explicitConfigPath);
-    if (!fs.existsSync(resolved)) {
+    let stats: fs.Stats;
+    try {
+      stats = fs.statSync(resolved);
+    } catch {
       throw new InputFileError(`Config file not found: "${explicitConfigPath}".`);
+    }
+    if (!stats.isFile()) {
+      throw new InputFileError(`Config path is not a regular file: "${explicitConfigPath}".`);
+    }
+    if (stats.size > 1024 * 1024) {
+      throw new InputFileError(`Config file "${explicitConfigPath}" exceeds 1 MB limit.`);
     }
     targetPath = resolved;
   } else {
     for (const candidate of DEFAULT_CONFIG_FILENAMES) {
       const resolved = path.resolve(cwd, candidate);
       if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        if (fs.statSync(resolved).size > 1024 * 1024) {
+          throw new InputFileError(`Config file "${resolved}" exceeds 1 MB limit.`);
+        }
         targetPath = resolved;
         break;
       }

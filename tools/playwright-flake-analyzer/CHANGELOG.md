@@ -5,6 +5,19 @@ All notable changes to `playwright-flake-analyzer` will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-02
+
+### Fixed
+
+- Fixed partial quarantine matching in `baseline.ts` so entries like `{ file, title }` without `project` scope accurately to that file/project instead of falling back to global title matching, and deduplicated resolved flaky keys.
+- Fixed multi-run history ledger (`history.ts`) so `--repeat-each=N` repetitions within one Playwright execution report aggregate as a single run per test fingerprint rather than inflating run counts.
+- Fixed `pw-flake serve --history` to pass `historyPath` and `historyLimit` for read-only historical trend previews in the live dashboard, and guarded `--baseline -` / `--history -` in `serve`.
+- Fixed CLI validation so `--history-limit 0` exits with code `3` (`INVALID_ARGUMENTS`) instead of silently resetting to `30`.
+- Fixed missing `.chip-passed` CSS rule and added keyboard (`Enter`/`Space`) row expansion accessibility in `html-reporter.ts`.
+- Fixed composite `action.yml` cross-platform temp path handling on Windows bash runners, added `node_modules` existence check alongside `dist/cli/bin.js`, guarded unset `$GITHUB_OUTPUT`, and ensured nested `html-output` parent directories exist.
+- Added regular-file (`isFile()`) and byte-size guards in `loadHistoryFile` and `loadCliConfig`.
+- Updated `engines.node` to `>=22.12.0` (matching maintained Node 22/24/26 LTS and runtime `commander` requirements) and upgraded CI / sync GitHub Action dependencies to Node 24 runtimes (`actions/checkout@v7.0.1`, `actions/setup-node@v7.2.0`).
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

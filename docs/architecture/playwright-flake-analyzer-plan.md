@@ -2,7 +2,7 @@
 
 **Product:** Playwright Flake Analyzer (`playwright-flake-analyzer` / `pw-flake`)
 **Toolkit Repository:** `quality-engineering-toolkit` (`tools/playwright-flake-analyzer/`)
-**Target Runtime:** Node.js `>= 20.0.0` (LTS 20, 22, 24), TypeScript strict ESM
+**Target Runtime:** Node.js `>= 22.12.0` (LTS 22, 24, 26), TypeScript strict ESM
 
 ---
 
@@ -133,7 +133,7 @@ Local-first offline execution; no `stdout`/`stderr`/attachments/stack traces in 
 ## 21–23. Testing, CI/CD, and Dependency Selection
 
 - **Testing:** Vitest unit tests (classifier, metrics, gates, redaction, schema, file I/O), integration tests (identity collisions, large reports, pipe escaping), genuine Playwright compatibility fixture generated via `@playwright/test@1.65.1`, and CLI process tests.
-- **CI:** GitHub Actions matrix on Node 20/22/24 with pinned commit SHAs, least-privilege `contents: read`, Prettier check, strict ESLint, `tsc`, Vitest coverage, `npm pack --dry-run`, and `npm audit --omit=dev`.
+- **CI:** GitHub Actions matrix on Node 22/24/26 with pinned commit SHAs, least-privilege `contents: read`, Prettier check, strict ESLint, `tsc`, Vitest coverage, `npm pack --dry-run`, and `npm audit --omit=dev`.
 - **Dependencies:** Runtime: `commander`, `zod`. Dev: `typescript` (`5.9.x`), `vitest`, `@vitest/coverage-v8`, `eslint`, `typescript-eslint`, `prettier`, `@types/node`, `@playwright/test`.
 
 ## 24–25. Repository Synchronization & Documentation

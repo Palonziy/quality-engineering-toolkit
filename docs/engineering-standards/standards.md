@@ -5,7 +5,7 @@ Every product in `quality-engineering-toolkit` adheres to these baseline enginee
 ## 1. Language & Runtime Baseline
 
 - **TypeScript**: `strict: true`, `noUncheckedIndexedAccess: true`, `exactOptionalPropertyTypes: true` (where practical), `noImplicitOverride: true`, zero unjustified `any` or `@ts-ignore`.
-- **Node.js**: Target active LTS (`>= 20.0.0` minimum supported; tested on Node 20, 22, and 24).
+- **Node.js**: Target maintained LTS releases (`>= 22.12.0` minimum supported; `22.x`, `24.x`, and `26.x`).
 - **Module Format**: Native ESM (`"type": "module"`) or clean dual-compatible NodeNext compilation with explicit `.js` relative import specifiers or bundler-free `tsc` output.
 
 ## 2. Deterministic Analysis & Evidence Discipline

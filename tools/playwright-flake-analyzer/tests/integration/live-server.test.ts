@@ -3,6 +3,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { analyzePlaywrightReport } from '../../src/analyzer/analyze.js';
+import { applyAndPersistHistory, loadHistoryFile } from '../../src/analyzer/history.js';
 import { InputFileError } from '../../src/domain/errors.js';
 import { startLiveReportServer } from '../../src/server/live-server.js';
 
@@ -147,6 +149,58 @@ describe('startLiveReportServer', () => {
       fs.writeFileSync(reportPath, '{invalid', 'utf8');
       expect(handle.reloadNow()).toBe(false);
       expect(handle.getCurrentReport().metrics.flakyTests).toBe(1);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('surfaces read-only history trends when historyPath is provided without mutating history on disk', async () => {
+    const reportPath = path.join(tempDir, 'report.json');
+    const historyPath = path.join(tempDir, 'history.json');
+    const rawReport = {
+      suites: [
+        {
+          title: 'live.spec.ts',
+          file: 'live.spec.ts',
+          specs: [
+            {
+              id: 't1',
+              title: 'flaky live check',
+              file: 'live.spec.ts',
+              line: 1,
+              column: 1,
+              tests: [
+                {
+                  projectName: 'chromium',
+                  expectedStatus: 'passed',
+                  results: [
+                    { retry: 0, status: 'failed', duration: 10 },
+                    { retry: 1, status: 'passed', duration: 15 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    fs.writeFileSync(reportPath, JSON.stringify(rawReport), 'utf8');
+    applyAndPersistHistory(historyPath, analyzePlaywrightReport(rawReport));
+
+    const handle = await startLiveReportServer(reportPath, {
+      port: 0,
+      historyPath,
+      historyLimit: 10,
+    });
+    try {
+      const apiRes = await httpGet(`${handle.url}/api/report`);
+      const parsed = JSON.parse(apiRes.body) as {
+        history?: { totalRunsRecorded: number; topChronicFlakyTests: Array<{ flakyRuns: number }> };
+      };
+      expect(parsed.history).toBeDefined();
+      expect(parsed.history?.topChronicFlakyTests[0]?.flakyRuns).toBe(2);
+      // On-disk history ledger must stay at 1 recorded run (read-only preview during serve)
+      expect(loadHistoryFile(historyPath).runs).toHaveLength(1);
     } finally {
       await handle.close();
     }

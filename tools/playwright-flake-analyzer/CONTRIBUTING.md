@@ -13,7 +13,7 @@ Thank you for contributing to `playwright-flake-analyzer`.
 
 Prerequisites:
 
-- Node.js `>= 20.0.0`
+- Node.js `>= 22.12.0` (Node 22, 24, and 26 LTS lines)
 - npm `>= 10.0.0`
 
 ```bash

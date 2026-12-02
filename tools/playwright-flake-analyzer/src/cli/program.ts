@@ -99,7 +99,7 @@ function parseFiniteNumber(raw: string, flagName: string, min: number, max: numb
   return num;
 }
 
-function parseNonNegativeInt(raw: string, flagName: string, max = 1_000_000): number {
+function parseIntRange(raw: string, flagName: string, min = 0, max = 1_000_000): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new CliUsageError(
@@ -107,9 +107,9 @@ function parseNonNegativeInt(raw: string, flagName: string, max = 1_000_000): nu
     );
   }
   const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num > max) {
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
     throw new CliUsageError(
-      `Invalid value "${raw}" for ${flagName}: must be an integer <= ${String(max)}.`,
+      `Invalid value "${raw}" for ${flagName}: must be an integer between ${String(min)} and ${String(max)}.`,
     );
   }
   return num;
@@ -176,7 +176,7 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
     : (config.format ?? parseFormat(rawOpts.format ?? 'terminal'));
 
   const slowLimit = isCliSource(cmd, 'slowLimit')
-    ? parseNonNegativeInt(rawOpts.slowLimit ?? String(DEFAULT_SLOW_LIMIT), '--slow-limit', 1000)
+    ? parseIntRange(rawOpts.slowLimit ?? String(DEFAULT_SLOW_LIMIT), '--slow-limit', 0, 1000)
     : (config.slowLimit ?? DEFAULT_SLOW_LIMIT);
 
   const slowThreshold = isCliSource(cmd, 'slowThreshold')
@@ -184,7 +184,7 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
     : (config.slowThreshold ?? 0);
 
   const maxDisplay = isCliSource(cmd, 'maxDisplay')
-    ? parseNonNegativeInt(rawOpts.maxDisplay ?? String(DEFAULT_MAX_DISPLAY), '--max-display')
+    ? parseIntRange(rawOpts.maxDisplay ?? String(DEFAULT_MAX_DISPLAY), '--max-display')
     : (config.maxDisplay ?? DEFAULT_MAX_DISPLAY);
 
   const maxInputMb = isCliSource(cmd, 'maxInputMb')
@@ -216,9 +216,10 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
     : (config.failOnInconclusive ?? false);
 
   const historyLimit = isCliSource(cmd, 'historyLimit')
-    ? parseNonNegativeInt(
+    ? parseIntRange(
         rawOpts.historyLimit ?? String(DEFAULT_HISTORY_LIMIT),
         '--history-limit',
+        1,
         1000,
       )
     : (config.historyLimit ?? DEFAULT_HISTORY_LIMIT);
@@ -226,7 +227,7 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   const merged: AnalyzeCliOptions = {
     format,
     overwrite: Boolean(rawOpts.overwrite),
-    historyLimit: historyLimit > 0 ? historyLimit : DEFAULT_HISTORY_LIMIT,
+    historyLimit,
     failOnInterrupted,
     failOnInconclusive,
     slowLimit,
@@ -261,16 +262,13 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   }
 
   if (rawOpts.maxFlakyCount !== undefined) {
-    merged.maxFlakyCount = parseNonNegativeInt(rawOpts.maxFlakyCount, '--max-flaky-count');
+    merged.maxFlakyCount = parseIntRange(rawOpts.maxFlakyCount, '--max-flaky-count');
   } else if (config.maxFlakyCount !== undefined) {
     merged.maxFlakyCount = config.maxFlakyCount;
   }
 
   if (rawOpts.maxNewFlakyCount !== undefined) {
-    merged.maxNewFlakyCount = parseNonNegativeInt(
-      rawOpts.maxNewFlakyCount,
-      '--max-new-flaky-count',
-    );
+    merged.maxNewFlakyCount = parseIntRange(rawOpts.maxNewFlakyCount, '--max-new-flaky-count');
   } else if (config.maxNewFlakyCount !== undefined) {
     merged.maxNewFlakyCount = config.maxNewFlakyCount;
   }
@@ -293,7 +291,7 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   }
 
   if (rawOpts.maxFailedCount !== undefined) {
-    merged.maxFailedCount = parseNonNegativeInt(rawOpts.maxFailedCount, '--max-failed-count');
+    merged.maxFailedCount = parseIntRange(rawOpts.maxFailedCount, '--max-failed-count');
   } else if (config.maxFailedCount !== undefined) {
     merged.maxFailedCount = config.maxFailedCount;
   }
@@ -543,21 +541,31 @@ export function createCliProgram(io: CliIo): {
     .option('--tag <tag>', 'Filter to specific tag(s)', collectOption, [])
     .option('--no-redact', 'Disable conservative redaction of sensitive tokens')
     .action(async (reportPath: string, rawOpts: RawCommanderOptions) => {
-      const port = parseNonNegativeInt(rawOpts.port ?? '4173', '--port', 65_535);
+      const port = parseIntRange(rawOpts.port ?? '4173', '--port', 0, 65_535);
       const merged = mergeOptionsWithConfig(serveCmd, rawOpts);
       const maxInputBytes = Math.round(merged.maxInputMb * 1024 * 1024);
 
       let baselineData: unknown;
       let baselineSource: string | undefined;
       if (merged.baseline !== undefined) {
+        if (merged.baseline.trim() === '-') {
+          throw new CliUsageError('Baseline path cannot be "-" (stdin). Provide a file path.');
+        }
         const loadedBaseline = readJsonReportFile(merged.baseline, maxInputBytes);
         baselineData = loadedBaseline.data;
         baselineSource = loadedBaseline.fileName;
       }
 
+      if (merged.history !== undefined && merged.history.trim() === '-') {
+        throw new CliUsageError('History path cannot be "-" (stdin). Provide a file path.');
+      }
+
       const handle = await startLiveReportServer(reportPath, {
         port,
         maxInputBytes,
+        ...(merged.history !== undefined
+          ? { historyPath: merged.history, historyLimit: merged.historyLimit }
+          : {}),
         analysisOptions: {
           slowLimit: merged.slowLimit,
           slowThresholdMs: merged.slowThreshold,

@@ -108,7 +108,7 @@ runs:
       shell: bash
       working-directory: ${{ github.action_path }}
       run: |
-        if [ ! -f "dist/cli/bin.js" ]; then
+        if [ ! -f "dist/cli/bin.js" ] || [ ! -d "node_modules" ]; then
           npm ci --no-audit --no-fund
           npm run build
         fi
@@ -152,7 +152,12 @@ runs:
         [ "$INPUT_FAIL_ON_INTERRUPTED" = "true" ] && ARGS+=(--fail-on-interrupted)
         [ "$INPUT_FAIL_ON_INCONCLUSIVE" = "true" ] && ARGS+=(--fail-on-inconclusive)
 
-        JSON_OUT=$(mktemp)
+        JSON_OUT=$(node -e '
+          const os = require("node:os");
+          const path = require("node:path");
+          const base = process.env.RUNNER_TEMP || os.tmpdir();
+          console.log(path.join(base, "pw-flake-" + process.pid + "-" + Date.now() + ".json"));
+        ')
         export JSON_OUT
         node "$BIN" "${ARGS[@]}" --format json --output "$JSON_OUT" --overwrite
         EXIT_CODE=$?
@@ -184,9 +189,14 @@ runs:
 
             const actionRoot = process.env.ACTION_PATH;
             const distIndexUrl = pathToFileURL(path.join(actionRoot, 'dist/index.js')).href;
-            const prHelperUrl = pathToFileURL(path.join(actionRoot, 'dist/github/pr-comment.js')).href;
-            const { renderMarkdownReport, renderGithubAnnotations, renderHtmlReport, writeOutputFile } = await import(distIndexUrl);
-            const { extractPullRequestNumber, upsertPullRequestComment } = await import(prHelperUrl);
+            const {
+              renderMarkdownReport,
+              renderGithubAnnotations,
+              renderHtmlReport,
+              writeOutputFile,
+              extractPullRequestNumber,
+              upsertPullRequestComment,
+            } = await import(distIndexUrl);
 
             const report = JSON.parse(fs.readFileSync(process.env.JSON_OUT, 'utf8'));
 
@@ -199,7 +209,13 @@ runs:
             }
 
             if (process.env.INPUT_HTML_OUTPUT) {
-              writeOutputFile(process.env.INPUT_HTML_OUTPUT, renderHtmlReport(report), { overwrite: true });
+              try {
+                const htmlTarget = path.resolve(process.env.INPUT_HTML_OUTPUT);
+                fs.mkdirSync(path.dirname(htmlTarget), { recursive: true });
+                writeOutputFile(htmlTarget, renderHtmlReport(report), { overwrite: true });
+              } catch (err) {
+                console.warn('Warning: could not write HTML output: ' + (err instanceof Error ? err.message : String(err)));
+              }
             }
 
             if (process.env.INPUT_PR_COMMENT === 'true') {
@@ -223,7 +239,9 @@ runs:
             }
           " || true
         else
-          echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          if [ -n "$GITHUB_OUTPUT" ]; then
+            echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          fi
         fi
 
         rm -f "$JSON_OUT"

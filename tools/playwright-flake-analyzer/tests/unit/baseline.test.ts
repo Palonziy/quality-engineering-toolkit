@@ -196,4 +196,77 @@ describe('baseline and quarantine comparison', () => {
       }),
     ).toThrow(CliUsageError);
   });
+
+  it('matches partial quarantine selectors without leaking across files or projects', () => {
+    const multiFileReport = {
+      suites: [
+        {
+          title: 'a.spec.ts',
+          file: 'a.spec.ts',
+          specs: [
+            {
+              id: 's1',
+              title: 'shared title',
+              file: 'a.spec.ts',
+              line: 5,
+              column: 1,
+              tests: [
+                {
+                  projectName: 'chromium',
+                  expectedStatus: 'passed',
+                  results: [
+                    { retry: 0, status: 'failed', duration: 10 },
+                    { retry: 1, status: 'passed', duration: 15 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          title: 'b.spec.ts',
+          file: 'b.spec.ts',
+          specs: [
+            {
+              id: 's2',
+              title: 'shared title',
+              file: 'b.spec.ts',
+              line: 5,
+              column: 1,
+              tests: [
+                {
+                  projectName: 'chromium',
+                  expectedStatus: 'passed',
+                  results: [
+                    { retry: 0, status: 'failed', duration: 10 },
+                    { retry: 1, status: 'passed', duration: 15 },
+                  ],
+                },
+                {
+                  projectName: 'firefox',
+                  expectedStatus: 'passed',
+                  results: [
+                    { retry: 0, status: 'failed', duration: 10 },
+                    { retry: 1, status: 'passed', duration: 15 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const resFileTitle = analyzePlaywrightReport(multiFileReport, {
+      baselineData: { quarantined: [{ file: 'a.spec.ts', title: 'shared title' }] },
+    });
+    expect(resFileTitle.baseline?.knownFlakyCount).toBe(1);
+    expect(resFileTitle.baseline?.newFlakyCount).toBe(2);
+
+    const resFileOnly = analyzePlaywrightReport(multiFileReport, {
+      baselineData: { quarantined: [{ file: 'b.spec.ts', project: 'firefox' }] },
+    });
+    expect(resFileOnly.baseline?.knownFlakyCount).toBe(1);
+    expect(resFileOnly.baseline?.newFlakyCount).toBe(2);
+  });
 });

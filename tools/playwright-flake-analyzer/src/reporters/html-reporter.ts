@@ -291,7 +291,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   background: var(--bg-surface);
 }
 
-.chip-pass { color: var(--status-pass); background: var(--status-pass-soft); border-color: var(--status-pass-border); }
+.chip-pass, .chip-passed { color: var(--status-pass); background: var(--status-pass-soft); border-color: var(--status-pass-border); }
 .chip-flaky { color: var(--status-flaky); background: var(--status-flaky-soft); border-color: var(--status-flaky-border); }
 .chip-failed { color: var(--status-fail); background: var(--status-fail-soft); border-color: var(--status-fail-border); }
 .chip-expected_failure { color: var(--status-expected-fail); background: var(--status-expected-fail-soft); border-color: var(--status-expected-fail-border); }
@@ -1318,14 +1318,24 @@ const CLIENT_SCRIPT = `
 
           tr.appendChild(el('td', 'mono', fmtDuration(tc.totalDurationMs)));
 
-          tr.addEventListener('click', function () {
+          var isExpanded = state.expandedKeys.has(tc.testKey);
+          tr.tabIndex = 0;
+          tr.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+          function toggleRow() {
             if (state.expandedKeys.has(tc.testKey)) state.expandedKeys.delete(tc.testKey);
             else state.expandedKeys.add(tc.testKey);
             render();
+          }
+          tr.addEventListener('click', toggleRow);
+          tr.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              toggleRow();
+            }
           });
           tbody.appendChild(tr);
 
-          if (state.expandedKeys.has(tc.testKey)) {
+          if (isExpanded) {
             var dTr = el('tr', 'detail-row');
             var dTd = el('td', '');
             dTd.colSpan = 5;

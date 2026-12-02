@@ -21,7 +21,7 @@ import {
 } from './metrics.js';
 import { evaluateQualityGate } from './quality-gate.js';
 
-export const TOOL_VERSION = '0.1.0';
+export const TOOL_VERSION = '0.1.1';
 
 function sortTestsDeterministically(tests: AnalyzedTestCase[]): AnalyzedTestCase[] {
   return [...tests].sort((a, b) => {

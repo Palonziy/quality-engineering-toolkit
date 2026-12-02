@@ -49,6 +49,7 @@ describe('renderHtmlReport', () => {
 
     const html = renderHtmlReport(report, { liveMode: false });
     expect(html).toContain('<!DOCTYPE html>');
+    expect(html).toContain('.chip-passed');
     expect(html).toContain('--bg-canvas: #f5f7fb');
     expect(html).toContain('window.__PW_FLAKE_LIVE__ = false;');
     expect(html).not.toContain('</title><script>evil()</script>');

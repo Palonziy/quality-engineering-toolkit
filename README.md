@@ -19,7 +19,7 @@ Each tool in `tools/` is designed as a standalone product:
 
 | Product | Category | CLI | Status | Standalone Repo | Location |
 | --- | --- | --- | --- | --- | --- |
-| **Playwright Flake Analyzer** | Test Reliability & Diagnostics | `pw-flake` | Active (`0.1.0`) | [Palonziy/playwright-flake-analyzer](https://github.com/Palonziy/playwright-flake-analyzer) | [`tools/playwright-flake-analyzer`](tools/playwright-flake-analyzer/README.md) |
+| **Playwright Flake Analyzer** | Test Reliability & Diagnostics | `pw-flake` | Active (`0.1.1`) | [Palonziy/playwright-flake-analyzer](https://github.com/Palonziy/playwright-flake-analyzer) | [`tools/playwright-flake-analyzer`](tools/playwright-flake-analyzer/README.md) |
 
 ### Playwright Flake Analyzer (`pw-flake`)
 

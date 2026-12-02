@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { analyzePlaywrightReport } from '../analyzer/analyze.js';
+import {
+  DEFAULT_HISTORY_LIMIT,
+  loadHistoryFile,
+  updateHistoryWithReport,
+} from '../analyzer/history.js';
 import { InputFileError } from '../domain/errors.js';
 import type { AnalysisOptions, AnalysisReport } from '../domain/types.js';
 import {
@@ -15,6 +20,8 @@ export interface LiveServerOptions {
   port?: number;
   maxInputBytes?: number;
   analysisOptions?: AnalysisOptions;
+  historyPath?: string;
+  historyLimit?: number;
   onLog?: (message: string) => void;
 }
 
@@ -46,10 +53,25 @@ export function startLiveReportServer(
   const resolvedPath = validatePathString(rawReportPath, 'Input');
   const initialLoaded = readJsonReportFile(resolvedPath, maxBytes);
 
-  let currentReport = analyzePlaywrightReport(initialLoaded.data, {
-    ...options.analysisOptions,
-    inputFileName: initialLoaded.fileName,
-  });
+  function buildAnalyzedReport(data: unknown, fileName: string): AnalysisReport {
+    const report = analyzePlaywrightReport(data, {
+      ...options.analysisOptions,
+      inputFileName: fileName,
+    });
+    if (options.historyPath !== undefined) {
+      const loadedHistory = loadHistoryFile(options.historyPath);
+      const { trendSummary } = updateHistoryWithReport(
+        loadedHistory,
+        report,
+        path.basename(options.historyPath),
+        options.historyLimit ?? DEFAULT_HISTORY_LIMIT,
+      );
+      report.history = trendSummary;
+    }
+    return report;
+  }
+
+  let currentReport = buildAnalyzedReport(initialLoaded.data, initialLoaded.fileName);
 
   const sseClients = new Set<http.ServerResponse>();
   let debounceTimer: NodeJS.Timeout | null = null;
@@ -67,10 +89,7 @@ export function startLiveReportServer(
   function reloadNow(): boolean {
     try {
       const reloaded = readJsonReportFile(resolvedPath, maxBytes);
-      currentReport = analyzePlaywrightReport(reloaded.data, {
-        ...options.analysisOptions,
-        inputFileName: reloaded.fileName,
-      });
+      currentReport = buildAnalyzedReport(reloaded.data, reloaded.fileName);
       broadcastSse('report-updated', serializeReportForHtmlScript(currentReport));
       options.onLog?.(
         `Reloaded ${reloaded.fileName} (${String(currentReport.metrics.totalLogicalTests)} tests).`,
