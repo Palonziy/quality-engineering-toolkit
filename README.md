@@ -20,12 +20,19 @@ Each tool in `tools/` is designed as a standalone product:
 | Product | Category | CLI | Status | Standalone Repo | Location |
 | --- | --- | --- | --- | --- | --- |
 | **Playwright Flake Analyzer** | Test Reliability & Diagnostics | `pw-flake` | Active (`0.1.1`) | [Palonziy/playwright-flake-analyzer](https://github.com/Palonziy/playwright-flake-analyzer) | [`tools/playwright-flake-analyzer`](tools/playwright-flake-analyzer/README.md) |
+| **API Rate Limit Inspector** | API Reliability & HTTP 429 Forensics | `rate-inspect` | Active (`0.1.0`) | [Palonziy/api-rate-limit-inspector](https://github.com/Palonziy/api-rate-limit-inspector) | [`tools/api-rate-limit-inspector`](tools/api-rate-limit-inspector/README.md) |
 
 ### Playwright Flake Analyzer (`pw-flake`)
 
 Analyzes native Playwright JSON execution reports locally to uncover flaky tests masked by retries, separate transient instability from persistent failures, compute reliability metrics, rank slow tests, and enforce optional CI quality gates.
 
 See the [Playwright Flake Analyzer README](tools/playwright-flake-analyzer/README.md) for installation, CLI usage, metrics definitions, and CI examples.
+
+### API Rate Limit Inspector (`rate-inspect`)
+
+Local-first CLI, TypeScript library, and GitHub Action for forensic analysis of HTTP 429 rate limiting, `Retry-After` / `Date` clock-skew alignment, IETF & vendor quota headers, interactive HTML dashboards, and pacing comparisons across Newman, Postman CLI, Bruno CLI, and HAR 1.2 captures.
+
+See the [API Rate Limit Inspector README](tools/api-rate-limit-inspector/README.md) for installation, adapters, CI quality gates, and examples.
 
 ## Repository Layout
 
@@ -37,7 +44,8 @@ quality-engineering-toolkit/
 │   ├── architecture/            # Ecosystem, sync, and product architecture documents
 │   └── engineering-standards/   # Shared engineering, security, and testing standards
 ├── tools/
-│   └── playwright-flake-analyzer/   # Standalone product package
+│   ├── playwright-flake-analyzer/   # Standalone product package
+│   └── api-rate-limit-inspector/    # Standalone product package
 └── README.md
 ```
 
