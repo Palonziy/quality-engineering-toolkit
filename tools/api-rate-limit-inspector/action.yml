@@ -1,0 +1,218 @@
+name: 'API Rate Limit Inspector'
+description: 'Analyze Postman CLI, Newman, Bruno CLI, or HAR JSON execution reports for HTTP 429 throttling, Retry-After headers, and CI quality gates.'
+author: 'Quality Engineering Toolkit Contributors'
+
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  report-path:
+    description: 'Path to the execution report JSON or HAR file'
+    required: true
+  adapter:
+    description: 'Report adapter: auto, newman, postman-cli, har, or bruno'
+    required: false
+    default: 'auto'
+  provider:
+    description: 'Header provider profile: auto, github, openai, cloudflare, shopify, custom'
+    required: false
+    default: 'auto'
+  config:
+    description: 'Optional path to .rateinspectrc.json or rate-inspect.config.json'
+    required: false
+    default: ''
+  max-429-count:
+    description: 'Maximum allowed HTTP 429 responses'
+    required: false
+    default: ''
+  max-429-rate:
+    description: 'Maximum allowed HTTP 429 percentage of HTTP responses (0-100)'
+    required: false
+    default: ''
+  fail-on-429:
+    description: 'Fail if any HTTP 429 response occurred (true/false)'
+    required: false
+    default: 'false'
+  fail-on-suspected-throttle:
+    description: 'Fail if any 403/503 carried explicit throttle headers (true/false)'
+    required: false
+    default: 'false'
+  post-summary:
+    description: 'Append Markdown report to GitHub Actions Step Summary (true/false)'
+    required: false
+    default: 'true'
+  emit-annotations:
+    description: 'Emit workflow warning/error annotations (true/false)'
+    required: false
+    default: 'true'
+  pr-comment:
+    description: 'Create or update sticky PR comment on pull request events (requires pull-requests: write)'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used when pr-comment is true'
+    required: false
+    default: ${{ github.token }}
+  html-output:
+    description: 'Optional path to write a self-contained interactive HTML report'
+    required: false
+    default: ''
+
+outputs:
+  rate-limited-count:
+    description: 'Number of HTTP 429 responses observed'
+    value: ${{ steps.run-inspector.outputs.rate-limited-count }}
+  rate-limited-rate:
+    description: 'HTTP 429 percentage of responses with HTTP status'
+    value: ${{ steps.run-inspector.outputs.rate-limited-rate }}
+  suspected-throttle-count:
+    description: 'Number of throttle-annotated 403/503 responses'
+    value: ${{ steps.run-inspector.outputs.suspected-throttle-count }}
+  executions-with-response:
+    description: 'Count of executions returning an HTTP status code'
+    value: ${{ steps.run-inspector.outputs.executions-with-response }}
+  affected-endpoint-count:
+    description: 'Number of distinct endpoints that hit throttling'
+    value: ${{ steps.run-inspector.outputs.affected-endpoint-count }}
+  gate-passed:
+    description: 'Whether configured CI quality gate passed (true/false)'
+    value: ${{ steps.run-inspector.outputs.gate-passed }}
+  exit-code:
+    description: 'Process exit code returned by rate-inspect'
+    value: ${{ steps.run-inspector.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build API Rate Limit Inspector
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f "dist/cli/bin.js" ] || [ ! -d "node_modules" ]; then
+          npm ci --omit=dev --no-audit --no-fund
+          npm run build || true
+        fi
+
+    - name: Run API Rate Limit Inspector
+      id: run-inspector
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_ADAPTER: ${{ inputs.adapter }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_MAX_429_COUNT: ${{ inputs.max-429-count }}
+        INPUT_MAX_429_RATE: ${{ inputs.max-429-rate }}
+        INPUT_FAIL_ON_429: ${{ inputs.fail-on-429 }}
+        INPUT_FAIL_ON_SUSPECTED_THROTTLE: ${{ inputs.fail-on-suspected-throttle }}
+        INPUT_POST_SUMMARY: ${{ inputs.post-summary }}
+        INPUT_EMIT_ANNOTATIONS: ${{ inputs.emit-annotations }}
+        INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_HTML_OUTPUT: ${{ inputs.html-output }}
+      run: |
+        set +e
+        BIN="${ACTION_PATH}/dist/cli/bin.js"
+        ARGS=(analyze "$INPUT_REPORT_PATH" --adapter "$INPUT_ADAPTER" --provider "$INPUT_PROVIDER")
+
+        [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
+        [ -n "$INPUT_MAX_429_COUNT" ] && ARGS+=(--max-429-count "$INPUT_MAX_429_COUNT")
+        [ -n "$INPUT_MAX_429_RATE" ] && ARGS+=(--max-429-rate "$INPUT_MAX_429_RATE")
+        [ "$INPUT_FAIL_ON_429" = "true" ] && ARGS+=(--fail-on-429)
+        [ "$INPUT_FAIL_ON_SUSPECTED_THROTTLE" = "true" ] && ARGS+=(--fail-on-suspected-throttle)
+
+        JSON_OUT=$(node -e '
+          const os = require("node:os");
+          const path = require("node:path");
+          const base = process.env.RUNNER_TEMP || os.tmpdir();
+          console.log(path.join(base, "rate-inspect-" + process.pid + "-" + Date.now() + ".json"));
+        ')
+        export JSON_OUT
+        node "$BIN" "${ARGS[@]}" --format json --output "$JSON_OUT" --overwrite
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ] || [ "$EXIT_CODE" -eq 2 ]; then
+          node -e "
+            const fs = require('fs');
+            const r = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              const lines = [
+                'rate-limited-count=' + r.metrics.rateLimitedCount,
+                'rate-limited-rate=' + r.metrics.rateLimitedPercent,
+                'suspected-throttle-count=' + r.metrics.suspectedThrottleCount,
+                'executions-with-response=' + r.metrics.executionsWithResponse,
+                'affected-endpoint-count=' + r.metrics.affectedEndpointCount,
+                'gate-passed=' + r.qualityGate.passed,
+                'exit-code=' + process.argv[2],
+              ];
+              fs.appendFileSync(out, lines.join('\n') + '\n');
+            }
+          " "$JSON_OUT" "$EXIT_CODE"
+
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { pathToFileURL } from 'node:url';
+
+            const actionRoot = process.env.ACTION_PATH;
+            const distIndexUrl = pathToFileURL(path.join(actionRoot, 'dist/index.js')).href;
+            const {
+              renderMarkdownReport,
+              renderGithubAnnotations,
+              renderHtmlReport,
+              writeOutputFile,
+              extractPullRequestNumber,
+              upsertPullRequestComment,
+            } = await import(distIndexUrl);
+
+            const report = JSON.parse(fs.readFileSync(process.env.JSON_OUT, 'utf8'));
+
+            if (process.env.INPUT_POST_SUMMARY === 'true' && process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, renderMarkdownReport(report), 'utf8');
+            }
+
+            if (process.env.INPUT_EMIT_ANNOTATIONS === 'true') {
+              process.stdout.write(renderGithubAnnotations(report));
+            }
+
+            if (process.env.INPUT_HTML_OUTPUT) {
+              try {
+                const htmlTarget = path.resolve(process.env.INPUT_HTML_OUTPUT);
+                fs.mkdirSync(path.dirname(htmlTarget), { recursive: true });
+                writeOutputFile(htmlTarget, renderHtmlReport(report), { overwrite: true });
+              } catch (err) {
+                console.warn('Warning: could not write HTML output: ' + (err instanceof Error ? err.message : String(err)));
+              }
+            }
+
+            if (process.env.INPUT_PR_COMMENT === 'true') {
+              const prNum = extractPullRequestNumber(process.env.GITHUB_EVENT_PATH || '');
+              const repo = process.env.GITHUB_REPOSITORY || '';
+              const token = process.env.INPUT_GITHUB_TOKEN || '';
+              if (prNum && repo && token) {
+                try {
+                  const res = await upsertPullRequestComment({
+                    repository: repo,
+                    prNumber: prNum,
+                    token,
+                    body: renderMarkdownReport(report),
+                    apiBaseUrl: process.env.GITHUB_API_URL || 'https://api.github.com',
+                  });
+                  console.log('PR comment ' + res.action + ' (#' + res.commentId + ').');
+                } catch (err) {
+                  console.warn('Warning: could not post PR comment: ' + (err instanceof Error ? err.message : String(err)));
+                }
+              }
+            }
+          " || true
+        else
+          if [ -n "$GITHUB_OUTPUT" ]; then
+            echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+        rm -f "$JSON_OUT"
+        exit "$EXIT_CODE"

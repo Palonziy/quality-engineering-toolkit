@@ -1,0 +1,77 @@
+{
+  "name": "api-rate-limit-inspector",
+  "version": "0.1.0",
+  "description": "Local-first CLI and TypeScript library for forensic analysis of HTTP 429 rate limiting, Retry-After headers, endpoint buckets, and pacing profiles in Postman CLI and Newman JSON reports.",
+  "keywords": [
+    "rate-limit",
+    "http-429",
+    "newman",
+    "postman-cli",
+    "postman",
+    "retry-after",
+    "api-testing",
+    "sdet",
+    "qa",
+    "ci",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "Quality Engineering Toolkit Contributors",
+  "homepage": "https://github.com/Palonziy/api-rate-limit-inspector#readme",
+  "bugs": {
+    "url": "https://github.com/Palonziy/api-rate-limit-inspector/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Palonziy/api-rate-limit-inspector.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "rate-inspect": "./dist/cli/bin.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.4",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "newman": "^6.2.1",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}
