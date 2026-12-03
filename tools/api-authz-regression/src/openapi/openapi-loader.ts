@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { dereference, validate } from '@scalar/openapi-parser';
 import yaml from 'yaml';
 import { InputFileError } from '../domain/errors.js';
@@ -71,9 +72,122 @@ function normalizeSecurityArray(rawSecurity: unknown): Array<Record<string, stri
   return out;
 }
 
+function extractServerBasePath(rawServers: unknown): string | null {
+  if (!Array.isArray(rawServers) || rawServers.length === 0) {
+    return null;
+  }
+  const first: unknown = (rawServers as unknown[])[0];
+  if (!isRecord(first) || typeof first['url'] !== 'string') {
+    return null;
+  }
+  const rawUrl = first['url'].trim();
+  if (!rawUrl || rawUrl === '/') {
+    return null;
+  }
+  if (rawUrl.startsWith('/')) {
+    const clean = rawUrl.replace(/\/+$/, '');
+    return clean || null;
+  }
+  try {
+    // Handle templated hosts like https://{env}.example.com/api/v1 safely
+    const sanitized = rawUrl.replace(/\{[^}]+\}/g, 'placeholder');
+    const parsed = new URL(sanitized);
+    const clean = parsed.pathname.replace(/\/+$/, '');
+    return clean && clean !== '/' ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePointerInDoc(doc: unknown, jsonPointer: string): unknown {
+  if (!jsonPointer || jsonPointer === '#') return doc;
+  const trimmed = jsonPointer.replace(/^#\/?/, '');
+  if (!trimmed) return doc;
+  const segments = trimmed.split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let cur: unknown = doc;
+  for (const seg of segments) {
+    if (Array.isArray(cur)) {
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) {
+        return undefined;
+      }
+      cur = cur[idx];
+    } else if (isRecord(cur) && seg in cur) {
+      cur = cur[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+function bundleSafeLocalFileRefs(
+  root: unknown,
+  baseDir: string,
+  depth = 0,
+  fileCache: Map<string, unknown> = new Map(),
+): unknown {
+  if (depth > 8) {
+    throw new InputFileError('Exceeded maximum OpenAPI local $ref resolution depth (8).');
+  }
+  if (!root || typeof root !== 'object') return root;
+  if (Array.isArray(root)) {
+    return root.map((el) => bundleSafeLocalFileRefs(el, baseDir, depth, fileCache));
+  }
+
+  const rec = root as Record<string, unknown>;
+  if (typeof rec['$ref'] === 'string') {
+    const ref = rec['$ref'].trim();
+    if (!ref.startsWith('#')) {
+      if (/^(?:https?:|file:|\/\/)/i.test(ref) || path.isAbsolute(ref.split('#')[0] ?? '')) {
+        throw new InputFileError(
+          `Disallowed external OpenAPI $ref "${ref}". Only local internal "#/" or relative sibling file $ref pointers are supported.`,
+        );
+      }
+      const [relFile, hashPart] = ref.split('#');
+      if (!relFile || relFile.includes('\0')) {
+        throw new InputFileError(`Invalid local OpenAPI $ref "${ref}".`);
+      }
+      const resolvedFile = path.resolve(baseDir, relFile);
+      const normalizedRoot = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+      if (!resolvedFile.startsWith(normalizedRoot) && resolvedFile !== baseDir) {
+        throw new InputFileError(
+          `Disallowed parent-directory OpenAPI $ref "${ref}" escaping spec directory.`,
+        );
+      }
+      let targetDoc = fileCache.get(resolvedFile);
+      if (!targetDoc) {
+        const loaded = readBoundedTextFile(resolvedFile, 'OpenAPI $ref', DEFAULT_OPENAPI_MAX_BYTES);
+        try {
+          targetDoc = yaml.parse(loaded.content, { maxAliasCount: 100 });
+        } catch (err) {
+          throw new InputFileError(
+            `Malformed YAML/JSON in referenced OpenAPI file "${relFile}": ${(err as Error).message}`,
+          );
+        }
+        fileCache.set(resolvedFile, targetDoc);
+      }
+      const pointer = hashPart ? `#${hashPart}` : '#';
+      const resolvedTarget = resolvePointerInDoc(targetDoc, pointer);
+      if (resolvedTarget === undefined) {
+        throw new InputFileError(`Unresolvable local OpenAPI $ref "${ref}".`);
+      }
+      const cloned = structuredClone(resolvedTarget);
+      return bundleSafeLocalFileRefs(cloned, path.dirname(resolvedFile), depth + 1, fileCache);
+    }
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = bundleSafeLocalFileRefs(v, baseDir, depth, fileCache);
+  }
+  return out;
+}
+
 export async function parseOpenApiContent(
   rawText: string,
   sourceLabel: string,
+  options: { localBaseDir?: string } = {},
 ): Promise<OpenApiOperationIndex> {
   let rawDoc: unknown;
   try {
@@ -88,23 +202,29 @@ export async function parseOpenApiContent(
     throw new InputFileError(`Invalid OpenAPI ${sourceLabel}: expected a top-level object.`);
   }
 
-  assertNoExternalRefs(rawDoc);
+  const normalizedDoc = options.localBaseDir
+    ? bundleSafeLocalFileRefs(rawDoc, options.localBaseDir)
+    : rawDoc;
+  if (!isRecord(normalizedDoc)) {
+    throw new InputFileError(`Invalid OpenAPI ${sourceLabel}: expected a top-level object.`);
+  }
+  assertNoExternalRefs(normalizedDoc);
 
-  const valRes = await validate(rawDoc);
+  const valRes = await validate(normalizedDoc);
   if (!valRes.valid) {
     const firstErr = valRes.errors[0];
     const detail = firstErr ? firstErr.message : 'OpenAPI validation error';
     throw new InputFileError(`Invalid OpenAPI specification (${detail}).`);
   }
 
-  const derefRes = dereference(rawDoc);
+  const derefRes = dereference(normalizedDoc);
   if (derefRes.errors && derefRes.errors.length > 0) {
     throw new InputFileError(
       `Failed to resolve OpenAPI $ref pointers: ${derefRes.errors[0]?.message ?? 'unknown error'}.`,
     );
   }
 
-  const spec = derefRes.schema ?? derefRes.specification ?? rawDoc;
+  const spec = derefRes.schema ?? derefRes.specification ?? normalizedDoc;
   const specVersion =
     typeof spec['openapi'] === 'string'
       ? spec['openapi']
@@ -230,9 +350,12 @@ export async function parseOpenApiContent(
     );
   }
 
+  const serverBasePath = extractServerBasePath(spec['servers']);
+
   return {
     specVersion,
     title,
+    serverBasePath,
     schemes,
     operations,
     byOperationId,
@@ -247,7 +370,9 @@ export async function loadOpenApiFile(rawPath: string): Promise<{
   index: OpenApiOperationIndex;
 }> {
   const loaded = readBoundedTextFile(rawPath, 'OpenAPI', DEFAULT_OPENAPI_MAX_BYTES);
-  const index = await parseOpenApiContent(loaded.content, `"${rawPath}"`);
+  const index = await parseOpenApiContent(loaded.content, `"${rawPath}"`, {
+    localBaseDir: path.dirname(loaded.resolvedPath),
+  });
   return {
     resolvedPath: loaded.resolvedPath,
     fileName: loaded.fileName,

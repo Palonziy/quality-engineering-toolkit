@@ -1,7 +1,11 @@
+import path from 'node:path';
 import yaml from 'yaml';
+import { collectDynamicAuthEnvVars } from '../auth/auth-provider.js';
 import { CliUsageError, InputFileError } from '../domain/errors.js';
 import type {
+  ActorAuthConfig,
   AuthzPolicyDocument,
+  LifecycleStep,
   PolicyRuleDefinition,
   ResourceDefinition,
 } from '../domain/types.js';
@@ -58,27 +62,50 @@ function collectActorEnvVars(policy: AuthzPolicyDocument): string[] {
       for (const envName of Object.values(actor.auth.headersEnv)) {
         vars.add(envName);
       }
+    } else {
+      collectDynamicAuthEnvVars(actor.auth, vars);
     }
   }
   return Array.from(vars).sort();
 }
 
-export function parsePolicyContent(
-  rawText: string,
-  sourceLabel: string,
-  env: Record<string, string | undefined> = process.env,
-): { policy: AuthzPolicyDocument; requiredEnvVars: string[] } {
-  let rawData: unknown;
-  try {
-    rawData = yaml.parse(rawText, { maxAliasCount: 250, uniqueKeys: true });
-  } catch (err) {
-    throw new InputFileError(
-      `Malformed YAML/JSON in policy ${sourceLabel}: ${(err as Error).message}`,
-    );
+function collectSetupExtractedVars(setupSteps?: LifecycleStep[]): Set<string> {
+  const out = new Set<string>();
+  for (const step of setupSteps ?? []) {
+    for (const varName of Object.keys(step.extract ?? {})) {
+      out.add(varName);
+    }
   }
+  return out;
+}
 
+function resolveBodyEnvPlaceholders(
+  val: unknown,
+  ctx: EnvResolutionContext,
+  deferredVars: ReadonlySet<string>,
+): unknown {
+  if (typeof val === 'string') {
+    return resolveEnvPlaceholders(val, ctx, deferredVars);
+  }
+  if (Array.isArray(val)) {
+    return val.map((el) => resolveBodyEnvPlaceholders(el, ctx, deferredVars));
+  }
+  if (val !== null && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = resolveBodyEnvPlaceholders(v, ctx, deferredVars);
+    }
+    return out;
+  }
+  return val;
+}
+
+function parseValidatedObjectPolicy(
+  rawData: unknown,
+  env: Record<string, string | undefined>,
+): { policy: AuthzPolicyDocument; requiredEnvVars: string[] } {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) {
-    throw new InputFileError(`Invalid policy ${sourceLabel}: expected a YAML/JSON object.`);
+    throw new InputFileError('Invalid policy: expected a YAML/JSON object.');
   }
 
   const parsed = RawPolicyDocumentSchema.safeParse(rawData);
@@ -86,7 +113,6 @@ export function parsePolicyContent(
     const first = parsed.error.issues[0];
     const loc = first && first.path.length > 0 ? first.path.join('.') : 'root';
     const msg = first ? `${loc}: ${first.message}` : 'schema validation failed';
-    // Treat literal-secret / safety refusals cleanly as usage/safety refusal (exit 3), schema syntax as 3/4
     if (msg.includes('literal secret') || msg.includes('allowedHosts')) {
       throw new CliUsageError(`Policy validation blocked (${msg}).`);
     }
@@ -94,11 +120,53 @@ export function parsePolicyContent(
   }
 
   const rawPolicy = parsed.data;
-  const envCtx: EnvResolutionContext = { env, missingVars: new Set<string>() };
+  if (rawPolicy.policies.length === 0) {
+    throw new InputFileError(
+      'Invalid policy schema (policies: Array must contain at least 1 element).',
+    );
+  }
 
+  const envCtx: EnvResolutionContext = { env, missingVars: new Set<string>() };
   const resolvedBaseUrl = resolveEnvPlaceholders(rawPolicy.target.baseUrl, envCtx).trim();
 
-  // Check duplicate policy rule IDs
+  const cleanSetup: LifecycleStep[] | undefined = rawPolicy.setup?.map((s) => {
+    if (!rawPolicy.actors[s.actor]) {
+      throw new CliUsageError(`Setup step "${s.id}" references unknown actor "${s.actor}".`);
+    }
+    return {
+      id: s.id,
+      actor: s.actor,
+      ...(s.operationId !== undefined ? { operationId: s.operationId } : {}),
+      ...(s.method !== undefined ? { method: s.method } : {}),
+      ...(s.path !== undefined ? { path: s.path } : {}),
+      ...(s.headers !== undefined ? { headers: s.headers } : {}),
+      ...(s.query !== undefined ? { query: s.query } : {}),
+      ...(s.body !== undefined ? { body: s.body } : {}),
+      ...(s.expectedStatus !== undefined ? { expectedStatus: s.expectedStatus } : {}),
+      ...(s.extract !== undefined ? { extract: s.extract } : {}),
+    };
+  });
+
+  const cleanTeardown: LifecycleStep[] | undefined = rawPolicy.teardown?.map((s) => {
+    if (!rawPolicy.actors[s.actor]) {
+      throw new CliUsageError(`Teardown step "${s.id}" references unknown actor "${s.actor}".`);
+    }
+    return {
+      id: s.id,
+      actor: s.actor,
+      ...(s.operationId !== undefined ? { operationId: s.operationId } : {}),
+      ...(s.method !== undefined ? { method: s.method } : {}),
+      ...(s.path !== undefined ? { path: s.path } : {}),
+      ...(s.headers !== undefined ? { headers: s.headers } : {}),
+      ...(s.query !== undefined ? { query: s.query } : {}),
+      ...(s.body !== undefined ? { body: s.body } : {}),
+      ...(s.expectedStatus !== undefined ? { expectedStatus: s.expectedStatus } : {}),
+      ...(s.extract !== undefined ? { extract: s.extract } : {}),
+    };
+  });
+
+  const setupVars = collectSetupExtractedVars(cleanSetup);
+
   const seenPolicyIds = new Set<string>();
   for (const rule of rawPolicy.policies) {
     if (seenPolicyIds.has(rule.id)) {
@@ -107,7 +175,6 @@ export function parsePolicyContent(
     seenPolicyIds.add(rule.id);
   }
 
-  // Validate actor references and resource parameters (resolving non-secret ${VAR} placeholders)
   const resolvedResources: Record<string, ResourceDefinition> = {};
   for (const [resId, res] of Object.entries(rawPolicy.resources)) {
     if (res.ownerActor && !rawPolicy.actors[res.ownerActor]) {
@@ -128,7 +195,7 @@ export function parsePolicyContent(
     if (res.parameters) {
       const pathParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.path ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx);
+        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
         if (looksLikeLiteralSecret(resolved)) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.path.${k}" resolved to a secret literal.`,
@@ -138,7 +205,7 @@ export function parsePolicyContent(
       }
       const queryParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.query ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx);
+        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
         if (looksLikeLiteralSecret(resolved)) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.query.${k}" resolved to a secret literal.`,
@@ -148,7 +215,7 @@ export function parsePolicyContent(
       }
       const headerParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.headers ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx);
+        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
         if (looksLikeLiteralSecret(resolved) || SENSITIVE_HEADER_NAMES.has(k.toLowerCase())) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.headers.${k}" cannot contain credentials or sensitive auth headers; configure actor auth instead.`,
@@ -160,7 +227,9 @@ export function parsePolicyContent(
         path: pathParams,
         query: queryParams,
         headers: headerParams,
-        ...(res.parameters.body !== undefined ? { body: res.parameters.body } : {}),
+        ...(res.parameters.body !== undefined
+          ? { body: resolveBodyEnvPlaceholders(res.parameters.body, envCtx, setupVars) }
+          : {}),
       };
     }
     resolvedResources[resId] = nextRes;
@@ -241,9 +310,36 @@ export function parsePolicyContent(
 
   const cleanActors: AuthzPolicyDocument['actors'] = {};
   for (const [actorId, actorDef] of Object.entries(rawPolicy.actors)) {
+    const rawAuth = actorDef.auth;
+    let cleanAuth: ActorAuthConfig;
+    if (rawAuth.type === 'oauth2ClientCredentials') {
+      cleanAuth = {
+        type: 'oauth2ClientCredentials',
+        tokenUrl: resolveEnvPlaceholders(rawAuth.tokenUrl, envCtx).trim(),
+        clientIdEnv: rawAuth.clientIdEnv,
+        clientSecretEnv: rawAuth.clientSecretEnv,
+        ...(rawAuth.scope !== undefined ? { scope: rawAuth.scope } : {}),
+        ...(rawAuth.audience !== undefined ? { audience: rawAuth.audience } : {}),
+      };
+    } else if (rawAuth.type === 'login') {
+      cleanAuth = {
+        type: 'login',
+        url: resolveEnvPlaceholders(rawAuth.url, envCtx).trim(),
+        ...(rawAuth.method !== undefined ? { method: rawAuth.method } : {}),
+        ...(rawAuth.headers !== undefined ? { headers: rawAuth.headers } : {}),
+        ...(rawAuth.body !== undefined ? { body: rawAuth.body } : {}),
+        ...(rawAuth.tokenJsonPath !== undefined ? { tokenJsonPath: rawAuth.tokenJsonPath } : {}),
+        ...(rawAuth.headerName !== undefined ? { headerName: rawAuth.headerName } : {}),
+        ...(rawAuth.tokenPrefix !== undefined ? { tokenPrefix: rawAuth.tokenPrefix } : {}),
+        ...(rawAuth.captureCookies !== undefined ? { captureCookies: rawAuth.captureCookies } : {}),
+      };
+    } else {
+      cleanAuth = rawAuth;
+    }
+
     cleanActors[actorId] = {
       roles: actorDef.roles,
-      auth: actorDef.auth,
+      auth: cleanAuth,
       ...(actorDef.tenant !== undefined ? { tenant: actorDef.tenant } : {}),
       ...(actorDef.scopes !== undefined ? { scopes: actorDef.scopes } : {}),
       ...(actorDef.expectInvalidAuth !== undefined
@@ -274,16 +370,37 @@ export function parsePolicyContent(
       ...(rawPolicy.safety.rateLimitRps !== undefined
         ? { rateLimitRps: rawPolicy.safety.rateLimitRps }
         : {}),
+      ...(rawPolicy.safety.tls !== undefined
+        ? {
+            tls: {
+              ...(rawPolicy.safety.tls.caFile !== undefined
+                ? { caFile: rawPolicy.safety.tls.caFile }
+                : {}),
+              ...(rawPolicy.safety.tls.certFile !== undefined
+                ? { certFile: rawPolicy.safety.tls.certFile }
+                : {}),
+              ...(rawPolicy.safety.tls.keyFile !== undefined
+                ? { keyFile: rawPolicy.safety.tls.keyFile }
+                : {}),
+              ...(rawPolicy.safety.tls.rejectUnauthorized !== undefined
+                ? { rejectUnauthorized: rawPolicy.safety.tls.rejectUnauthorized }
+                : {}),
+            },
+          }
+        : {}),
     },
     conflictStrategy: rawPolicy.conflictStrategy,
     roles: cleanRoles,
     actors: cleanActors,
     resources: resolvedResources,
     policies: cleanPolicies,
+    ...(cleanSetup !== undefined ? { setup: cleanSetup } : {}),
+    ...(cleanTeardown !== undefined ? { teardown: cleanTeardown } : {}),
   };
 
   const requiredEnvVars = collectActorEnvVars(normalizedPolicy);
   for (const v of requiredEnvVars) {
+    if (setupVars.has(v)) continue;
     if (env[v] === undefined || env[v].trim() === '') {
       envCtx.missingVars.add(v);
     }
@@ -300,12 +417,111 @@ export function parsePolicyContent(
   return { policy: normalizedPolicy, requiredEnvVars };
 }
 
+export function parsePolicyContent(
+  rawText: string,
+  sourceLabel: string,
+  env: Record<string, string | undefined> = process.env,
+): { policy: AuthzPolicyDocument; requiredEnvVars: string[] } {
+  let rawData: unknown;
+  try {
+    rawData = yaml.parse(rawText, { maxAliasCount: 250, uniqueKeys: true });
+  } catch (err) {
+    throw new InputFileError(
+      `Malformed YAML/JSON in policy ${sourceLabel}: ${(err as Error).message}`,
+    );
+  }
+  return parseValidatedObjectPolicy(rawData, env);
+}
+
+function mergePolicyFragment(
+  target: Record<string, unknown>,
+  fragment: Record<string, unknown>,
+  fragmentLabel: string,
+): void {
+  for (const mapKey of ['roles', 'actors', 'resources'] as const) {
+    const incoming = fragment[mapKey];
+    if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+      const existingMap =
+        target[mapKey] && typeof target[mapKey] === 'object' && !Array.isArray(target[mapKey])
+          ? (target[mapKey] as Record<string, unknown>)
+          : {};
+      for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+        if (k in existingMap) {
+          throw new CliUsageError(
+            `Included policy "${fragmentLabel}" duplicates "${mapKey}.${k}".`,
+          );
+        }
+        existingMap[k] = v;
+      }
+      target[mapKey] = existingMap;
+    }
+  }
+
+  for (const listKey of ['policies', 'setup', 'teardown'] as const) {
+    const incoming = fragment[listKey];
+    if (Array.isArray(incoming)) {
+      const existingArr = Array.isArray(target[listKey]) ? (target[listKey] as unknown[]) : [];
+      target[listKey] = [...existingArr, ...(incoming as unknown[])];
+    }
+  }
+}
+
 export function loadPolicyFile(
   rawPolicyPath: string,
   env: Record<string, string | undefined> = process.env,
 ): LoadedPolicyResult {
   const loaded = readBoundedTextFile(rawPolicyPath, 'Policy', DEFAULT_POLICY_MAX_BYTES);
-  const parsed = parsePolicyContent(loaded.content, `"${rawPolicyPath}"`, env);
+  let rootData: unknown;
+  try {
+    rootData = yaml.parse(loaded.content, { maxAliasCount: 250, uniqueKeys: true });
+  } catch (err) {
+    throw new InputFileError(
+      `Malformed YAML/JSON in policy "${rawPolicyPath}": ${(err as Error).message}`,
+    );
+  }
+  if (rootData === null || typeof rootData !== 'object' || Array.isArray(rootData)) {
+    throw new InputFileError(`Invalid policy "${rawPolicyPath}": expected a YAML/JSON object.`);
+  }
+
+  const rootObj = { ...(rootData as Record<string, unknown>) };
+  const includedPaths: string[] = [loaded.resolvedPath];
+  const rawIncludes = rootObj['includes'];
+  if (Array.isArray(rawIncludes) && rawIncludes.length > 0) {
+    if (rawIncludes.length > 20) {
+      throw new InputFileError('Policy includes cannot exceed 20 files.');
+    }
+    const baseDir = path.dirname(loaded.resolvedPath);
+    const seen = new Set<string>([loaded.resolvedPath]);
+    for (const entry of rawIncludes) {
+      if (typeof entry !== 'string' || !entry.trim() || entry.includes('\0')) {
+        throw new InputFileError('Invalid path entry inside policy "includes".');
+      }
+      const incPath = path.resolve(baseDir, entry);
+      if (seen.has(incPath)) {
+        throw new InputFileError(`Cyclic or duplicate policy include detected: "${entry}".`);
+      }
+      seen.add(incPath);
+      const fragLoaded = readBoundedTextFile(incPath, 'Policy include', DEFAULT_POLICY_MAX_BYTES);
+      let fragData: unknown;
+      try {
+        fragData = yaml.parse(fragLoaded.content, { maxAliasCount: 250, uniqueKeys: true });
+      } catch (err) {
+        throw new InputFileError(
+          `Malformed YAML/JSON in included policy "${entry}": ${(err as Error).message}`,
+        );
+      }
+      if (fragData === null || typeof fragData !== 'object' || Array.isArray(fragData)) {
+        throw new InputFileError(
+          `Invalid included policy "${entry}": expected a YAML/JSON object.`,
+        );
+      }
+      mergePolicyFragment(rootObj, fragData as Record<string, unknown>, entry);
+      includedPaths.push(fragLoaded.resolvedPath);
+    }
+    delete rootObj['includes'];
+  }
+
+  const parsed = parseValidatedObjectPolicy(rootObj, env);
   return {
     resolvedPath: loaded.resolvedPath,
     fileName: loaded.fileName,

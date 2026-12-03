@@ -62,6 +62,29 @@ const ActorAuthSchema = z.discriminatedUnion('type', [
       headersEnv: z.record(z.string().min(1), EnvVarNameSchema),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('oauth2ClientCredentials'),
+      tokenUrl: NonSecretStringSchema,
+      clientIdEnv: EnvVarNameSchema,
+      clientSecretEnv: EnvVarNameSchema,
+      scope: z.string().min(1).optional(),
+      audience: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('login'),
+      url: NonSecretStringSchema,
+      method: HttpVerbSchema.optional(),
+      headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+      body: z.unknown().optional(),
+      tokenJsonPath: z.string().min(1).optional(),
+      headerName: z.string().min(1).optional(),
+      tokenPrefix: z.string().optional(),
+      captureCookies: z.boolean().optional(),
+    })
+    .strict(),
 ]);
 
 const RoleDefinitionSchema = z
@@ -155,6 +178,38 @@ const PolicyRuleSchema = z
     }
   });
 
+const TlsConfigSchema = z
+  .object({
+    caFile: z.string().min(1).optional(),
+    certFile: z.string().min(1).optional(),
+    keyFile: z.string().min(1).optional(),
+    rejectUnauthorized: z.boolean().optional(),
+  })
+  .strict();
+
+const LifecycleStepSchema = z
+  .object({
+    id: z.string().min(1),
+    actor: z.string().min(1),
+    operationId: z.string().min(1).optional(),
+    method: HttpVerbSchema.optional(),
+    path: z.string().min(1).optional(),
+    headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    body: z.unknown().optional(),
+    expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).optional(),
+    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+  })
+  .strict()
+  .superRefine((step, ctx) => {
+    if (!step.operationId && !step.path) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Lifecycle step "${step.id}" must specify either "operationId" or "path".`,
+      });
+    }
+  });
+
 const SafetyConfigSchema = z
   .object({
     allowedHosts: z.array(z.string().min(1)).min(1, 'safety.allowedHosts must not be empty.'),
@@ -172,12 +227,14 @@ const SafetyConfigSchema = z
       .min(1024)
       .max(20 * 1024 * 1024)
       .default(1048576),
+    tls: TlsConfigSchema.optional(),
   })
   .strict();
 
 export const RawPolicyDocumentSchema = z
   .object({
     version: z.literal(1),
+    includes: z.array(z.string().min(1)).optional(),
     target: z
       .object({
         baseUrl: NonSecretStringSchema,
@@ -188,7 +245,9 @@ export const RawPolicyDocumentSchema = z
     conflictStrategy: z.enum(['fail', 'deny-overrides']).default('fail'),
     roles: z.record(z.string().min(1), RoleDefinitionSchema).default({}),
     actors: z.record(z.string().min(1), ActorDefinitionSchema),
-    resources: z.record(z.string().min(1), ResourceDefinitionSchema),
-    policies: z.array(PolicyRuleSchema).min(1),
+    resources: z.record(z.string().min(1), ResourceDefinitionSchema).default({}),
+    policies: z.array(PolicyRuleSchema).default([]),
+    setup: z.array(LifecycleStepSchema).optional(),
+    teardown: z.array(LifecycleStepSchema).optional(),
   })
   .strict();

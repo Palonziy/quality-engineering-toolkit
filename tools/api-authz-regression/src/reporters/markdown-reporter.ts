@@ -44,6 +44,9 @@ export function renderMarkdownReport(
     lines.push(
       `| OpenAPI operation coverage | ${String(metrics.openApiOperationsCovered ?? 0)} / ${String(metrics.openApiOperationsTotal)} (${(metrics.openApiCoveragePercent ?? 0).toFixed(2)}%) |`,
     );
+    lines.push(
+      `| OpenAPI depth coverage (allow+deny) | ${String(metrics.openApiDepthCoveredOperations ?? 0)} / ${String(metrics.openApiOperationsTotal)} (${(metrics.openApiDepthCoveragePercent ?? 0).toFixed(2)}%) |`,
+    );
   }
   lines.push(`| Execution duration | ${String(metrics.durationMs)} ms |`);
   lines.push('');

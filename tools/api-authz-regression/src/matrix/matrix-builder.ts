@@ -54,9 +54,18 @@ function buildTargetUrl(
   baseUrl: string,
   resolvedPath: string,
   queryParams: Record<string, string>,
+  serverBasePath?: string | null,
 ): string {
   const base = new URL(baseUrl);
-  const basePathClean = base.pathname.replace(/\/+$/, '');
+  let basePathClean = base.pathname.replace(/\/+$/, '');
+  if (
+    serverBasePath &&
+    (basePathClean === '' || basePathClean === '/') &&
+    !resolvedPath.startsWith(`${serverBasePath}/`) &&
+    resolvedPath !== serverBasePath
+  ) {
+    basePathClean = serverBasePath.replace(/\/+$/, '');
+  }
   const relPathClean = resolvedPath.replace(/^\/+/, '');
   base.pathname = relPathClean ? `${basePathClean}/${relPathClean}` : basePathClean || '/';
   for (const [k, v] of Object.entries(queryParams).sort(([a], [b]) => a.localeCompare(b))) {
@@ -176,7 +185,12 @@ export function buildAuthorizationMatrix(
     const queryParams = resource.parameters?.query ?? {};
     const extraHeaders = resource.parameters?.headers ?? {};
     const resolvedPath = substitutePathParameters(pathTemplate, pathParams, resourceId);
-    const fullUrl = buildTargetUrl(policy.target.baseUrl, resolvedPath, queryParams);
+    const fullUrl = buildTargetUrl(
+      policy.target.baseUrl,
+      resolvedPath,
+      queryParams,
+      openApiIndex?.serverBasePath,
+    );
 
     const assertions: PolicyAssertions = rule.assertions ?? {};
     const inferredCategory = inferAuthorizationCategory({

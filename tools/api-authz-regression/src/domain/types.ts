@@ -34,7 +34,26 @@ export type ActorAuthConfig =
   | { type: 'bearer'; tokenEnv: string }
   | { type: 'basic'; usernameEnv: string; passwordEnv: string }
   | { type: 'apiKey'; keyEnv: string; in: 'header' | 'query'; name: string }
-  | { type: 'customHeaders'; headersEnv: Record<string, string> };
+  | { type: 'customHeaders'; headersEnv: Record<string, string> }
+  | {
+      type: 'oauth2ClientCredentials';
+      tokenUrl: string;
+      clientIdEnv: string;
+      clientSecretEnv: string;
+      scope?: string;
+      audience?: string;
+    }
+  | {
+      type: 'login';
+      url: string;
+      method?: HttpVerb;
+      headers?: Record<string, string>;
+      body?: unknown;
+      tokenJsonPath?: string;
+      headerName?: string;
+      tokenPrefix?: string;
+      captureCookies?: boolean;
+    };
 
 export interface RoleDefinition {
   description?: string;
@@ -95,6 +114,13 @@ export interface PolicyRuleDefinition {
   assertions?: PolicyAssertions;
 }
 
+export interface TlsConfig {
+  caFile?: string;
+  certFile?: string;
+  keyFile?: string;
+  rejectUnauthorized?: boolean;
+}
+
 export interface SafetyConfig {
   allowedHosts: string[];
   allowPrivateNetworkHosts: boolean;
@@ -106,6 +132,20 @@ export interface SafetyConfig {
   timeoutMs: number;
   rateLimitRps?: number;
   maxResponseBytes: number;
+  tls?: TlsConfig;
+}
+
+export interface LifecycleStep {
+  id: string;
+  actor: string;
+  operationId?: string;
+  method?: HttpVerb;
+  path?: string;
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+  body?: unknown;
+  expectedStatus?: number[];
+  extract?: Record<string, string>;
 }
 
 export interface TargetConfig {
@@ -115,6 +155,7 @@ export interface TargetConfig {
 
 export interface AuthzPolicyDocument {
   version: 1;
+  includes?: string[];
   target: TargetConfig;
   safety: SafetyConfig;
   conflictStrategy: ConflictStrategy;
@@ -122,6 +163,8 @@ export interface AuthzPolicyDocument {
   actors: Record<string, ActorDefinition>;
   resources: Record<string, ResourceDefinition>;
   policies: PolicyRuleDefinition[];
+  setup?: LifecycleStep[];
+  teardown?: LifecycleStep[];
 }
 
 export interface OpenApiSecuritySchemeInfo {
@@ -147,6 +190,7 @@ export interface OpenApiOperationInfo {
 export interface OpenApiOperationIndex {
   specVersion: string;
   title: string | null;
+  serverBasePath?: string | null;
   schemes: Record<string, OpenApiSecuritySchemeInfo>;
   operations: OpenApiOperationInfo[];
   byOperationId: Map<string, OpenApiOperationInfo>;
@@ -231,6 +275,9 @@ export interface AuthzMetrics {
   openApiOperationsTotal: number | null;
   openApiOperationsCovered: number | null;
   openApiCoveragePercent: number | null;
+  openApiDepthCoveredOperations?: number | null;
+  openApiDepthCoveragePercent?: number | null;
+  openApiShallowOperations?: number | null;
   durationMs: number;
 }
 

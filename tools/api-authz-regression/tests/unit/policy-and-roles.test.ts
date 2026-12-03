@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { parsePolicyContent } from '../../src/config/policy-loader.js';
+import { loadPolicyFile, parsePolicyContent } from '../../src/config/policy-loader.js';
 import { CliUsageError, InputFileError, OutputFileError } from '../../src/domain/errors.js';
 import { readBoundedTextFile } from '../../src/input/file-reader.js';
 import { writeOutputFile } from '../../src/input/file-writer.js';
@@ -179,5 +179,68 @@ describe('policy loader, role resolution, conflict checks, and file safety', () 
     expect(() => writeOutputFile(outFile, '{"ok":false}')).toThrow(OutputFileError);
     writeOutputFile(outFile, '{"ok":true,"v":2}', { overwrite: true });
     expect(fs.readFileSync(outFile, 'utf8')).toContain('"v":2');
+  });
+
+  it('loads multi-file modular policies via includes and rejects duplicate keys or cycles', () => {
+    const subFile = path.join(tempDir, 'orders.yaml');
+    fs.writeFileSync(
+      subFile,
+      `
+resources:
+  orderA:
+    method: GET
+    path: /orders/ord-1
+    ownerActor: userA
+policies:
+  - id: owner-read-order
+    actors: [userA]
+    resources: [orderA]
+    action: read
+    expected: allow
+    expectedStatus: [200]
+`,
+      'utf8',
+    );
+
+    const rootFile = path.join(tempDir, 'root.yaml');
+    fs.writeFileSync(
+      rootFile,
+      `
+version: 1
+includes:
+  - ./orders.yaml
+target:
+  baseUrl: \${API_BASE_URL}
+  environment: staging
+safety:
+  allowedHosts: [staging-api.example.test]
+actors:
+  userA:
+    roles: [user]
+    auth: { type: bearer, tokenEnv: USER_A_TOKEN }
+`,
+      'utf8',
+    );
+
+    const loaded = loadPolicyFile(rootFile, BASE_ENV);
+    expect(loaded.policy.resources['orderA']).toBeDefined();
+    expect(loaded.policy.policies).toHaveLength(1);
+
+    const cyclicRoot = path.join(tempDir, 'cyclic.yaml');
+    fs.writeFileSync(
+      cyclicRoot,
+      `
+version: 1
+includes:
+  - ./orders.yaml
+  - ./orders.yaml
+target: { baseUrl: \${API_BASE_URL}, environment: staging }
+safety: { allowedHosts: [staging-api.example.test] }
+actors:
+  userA: { roles: [user], auth: { type: bearer, tokenEnv: USER_A_TOKEN } }
+`,
+      'utf8',
+    );
+    expect(() => loadPolicyFile(cyclicRoot, BASE_ENV)).toThrow(InputFileError);
   });
 });

@@ -1,11 +1,11 @@
-import http from 'node:http';
-import https from 'node:https';
-import type { LookupFunction } from 'node:net';
 import { buildSafeReproductionHint, type ResolvedActorMaterial } from '../auth/auth-provider.js';
+import { CliUsageError } from '../domain/errors.js';
 import type {
   AuthzPolicyDocument,
   ExecutedTestResult,
   FailureType,
+  LifecycleStep,
+  OpenApiOperationIndex,
   ResolvedTestCase,
 } from '../domain/types.js';
 import { formatSafeErrorSummary } from '../security/redaction.js';
@@ -13,114 +13,207 @@ import {
   verifyTargetAddressPreConnect,
   type VerifiedTargetAddress,
 } from '../security/safety-guards.js';
-import { evaluateResponseAssertions, type HttpResponseCapture } from './assertions.js';
+import {
+  evaluateResponseAssertions,
+  getJsonPathValues,
+  type HttpResponseCapture,
+} from './assertions.js';
+import {
+  dispatchPinnedHttpRequest,
+  loadTlsRequestOptions,
+  type RawHttpResponse,
+  type TlsRequestOptions,
+} from './http-client.js';
 import { RateLimiter } from './rate-limiter.js';
 
 const MAX_REDIRECT_HOPS = 3;
+const RUNTIME_VAR_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const ENCODED_RUNTIME_VAR_REGEX = /(?:%24|\$)(?:%7B|\{)([A-Za-z_][A-Za-z0-9_]*)(?:%7D|\})/gi;
 
-interface RawHttpResponse {
-  status: number;
-  contentType: string | null;
-  location: string | null;
-  bodyText: string;
-  truncated: boolean;
+function substituteRuntimeString(
+  raw: string,
+  runtimeVars: Record<string, string>,
+  encodeValues: boolean,
+): string {
+  const replaceFn = (_full: string, name: string): string => {
+    const val = runtimeVars[name];
+    if (val === undefined) return _full;
+    if (encodeValues && (val.includes('..') || val.includes('\0'))) {
+      throw new CliUsageError(`Unsafe path traversal sequence in runtime variable "${name}".`);
+    }
+    return encodeValues ? encodeURIComponent(val) : val;
+  };
+  return raw.replace(ENCODED_RUNTIME_VAR_REGEX, replaceFn).replace(RUNTIME_VAR_REGEX, replaceFn);
 }
 
-function createPinnedLookup(pinned: VerifiedTargetAddress): LookupFunction {
-  return (_hostname, options, callback) => {
-    if ('all' in options && options.all) {
-      callback(null, [{ address: pinned.address, family: pinned.family }]);
-      return;
+function substituteRuntimeBody(val: unknown, runtimeVars: Record<string, string>): unknown {
+  if (typeof val === 'string') {
+    return substituteRuntimeString(val, runtimeVars, false);
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => substituteRuntimeBody(item, runtimeVars));
+  }
+  if (val !== null && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = substituteRuntimeBody(v, runtimeVars);
     }
-    callback(null, pinned.address, pinned.family);
+    return out;
+  }
+  return val;
+}
+
+function applyRuntimeVarsToCase(
+  tc: ResolvedTestCase,
+  runtimeVars: Record<string, string>,
+): ResolvedTestCase {
+  if (Object.keys(runtimeVars).length === 0) return tc;
+
+  const resolvedPath = substituteRuntimeString(tc.resolvedPath, runtimeVars, true);
+  const queryParams: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tc.queryParams)) {
+    queryParams[k] = substituteRuntimeString(v, runtimeVars, false);
+  }
+  const extraHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tc.extraHeaders)) {
+    extraHeaders[k] = substituteRuntimeString(v, runtimeVars, false);
+  }
+
+  const parsed = new URL(tc.fullUrl);
+  const origQueryKeys = Object.keys(tc.queryParams);
+  parsed.pathname = parsed.pathname.replace(ENCODED_RUNTIME_VAR_REGEX, (full, name: string) => {
+    const val = runtimeVars[name];
+    if (val === undefined) return full;
+    if (val.includes('..') || val.includes('\0')) {
+      throw new CliUsageError(`Unsafe path traversal sequence in runtime variable "${name}".`);
+    }
+    return encodeURIComponent(val);
+  });
+  for (const qk of origQueryKeys) {
+    const resolvedQ = queryParams[qk];
+    if (resolvedQ !== undefined) {
+      parsed.searchParams.set(qk, resolvedQ);
+    }
+  }
+
+  return {
+    ...tc,
+    resolvedPath,
+    fullUrl: parsed.toString(),
+    queryParams,
+    extraHeaders,
+    ...(tc.requestBody !== undefined
+      ? { requestBody: substituteRuntimeBody(tc.requestBody, runtimeVars) }
+      : {}),
   };
 }
 
-async function dispatchPinnedHttpRequest(options: {
-  url: URL;
-  method: string;
-  headers: Record<string, string>;
-  body?: string;
-  timeoutMs: number;
-  maxResponseBytes: number;
-  pinnedAddress: VerifiedTargetAddress | null;
-}): Promise<RawHttpResponse> {
-  const { url, method, headers, body, timeoutMs, maxResponseBytes, pinnedAddress } = options;
-  const isHttps = url.protocol === 'https:';
-  const transport = isHttps ? https : http;
-
-  return new Promise<RawHttpResponse>((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const reqHeaders: Record<string, string> = { ...headers };
-    if (body !== undefined) {
-      reqHeaders['content-length'] = String(Buffer.byteLength(body, 'utf8'));
-    }
-
-    const req = transport.request(
-      url,
-      {
-        method,
-        headers: reqHeaders,
-        signal,
-        ...(pinnedAddress ? { lookup: createPinnedLookup(pinnedAddress) } : {}),
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        let truncated = false;
-        let settled = false;
-
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          const merged = Buffer.concat(chunks, totalBytes);
-          const ctHeader = res.headers['content-type'];
-          const locHeader = res.headers['location'];
-          resolve({
-            status: res.statusCode ?? 0,
-            contentType: typeof ctHeader === 'string' ? ctHeader : null,
-            location: typeof locHeader === 'string' ? locHeader : null,
-            bodyText: merged.toString('utf8'),
-            truncated,
-          });
-        };
-
-        res.on('data', (chunk: Buffer) => {
-          if (truncated) return;
-          if (totalBytes + chunk.byteLength > maxResponseBytes) {
-            const remaining = maxResponseBytes - totalBytes;
-            if (remaining > 0) {
-              chunks.push(chunk.subarray(0, remaining));
-              totalBytes += remaining;
-            }
-            truncated = true;
-            res.destroy();
-            finish();
-            return;
-          }
-          chunks.push(chunk);
-          totalBytes += chunk.byteLength;
-        });
-
-        res.on('end', finish);
-        res.on('close', finish);
-        res.on('error', (err) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        });
-      },
+async function runLifecycleStep(
+  step: LifecycleStep,
+  kind: 'setup' | 'teardown',
+  secretsMap: Map<string, ResolvedActorMaterial>,
+  policy: AuthzPolicyDocument,
+  tlsOptions: TlsRequestOptions,
+  runtimeVars: Record<string, string>,
+  openApiIndex?: OpenApiOperationIndex,
+): Promise<void> {
+  const op = step.operationId ? openApiIndex?.byOperationId.get(step.operationId) : undefined;
+  const rawMethod = step.method ?? op?.method ?? (kind === 'setup' ? 'POST' : 'DELETE');
+  const rawPath = step.path ?? op?.pathTemplate;
+  if (!rawPath) {
+    throw new CliUsageError(
+      `Lifecycle ${kind} step "${step.id}" could not resolve a path (provide path or valid operationId).`,
     );
+  }
 
-    req.on('error', (err) => {
-      reject(err);
-    });
+  const resolvedPath = substituteRuntimeString(
+    rawPath.startsWith('/') ? rawPath : `/${rawPath}`,
+    runtimeVars,
+    true,
+  );
+  const targetUrl = new URL(policy.target.baseUrl);
+  const basePathClean = targetUrl.pathname.replace(/\/+$/, '');
+  const relPathClean = resolvedPath.replace(/^\/+/, '');
+  targetUrl.pathname = relPathClean ? `${basePathClean}/${relPathClean}` : basePathClean || '/';
 
-    if (body !== undefined) {
-      req.write(body);
+  const actorMat = secretsMap.get(step.actor) ?? {
+    headers: {},
+    queryParams: {},
+    secretValues: [],
+  };
+  for (const [qk, qv] of Object.entries(step.query ?? {})) {
+    targetUrl.searchParams.set(qk, substituteRuntimeString(qv, runtimeVars, false));
+  }
+  for (const [qk, qv] of Object.entries(actorMat.queryParams)) {
+    targetUrl.searchParams.set(qk, qv);
+  }
+
+  const headers: Record<string, string> = {
+    accept: 'application/json, text/plain, */*',
+    ...actorMat.headers,
+  };
+  for (const [hk, hv] of Object.entries(step.headers ?? {})) {
+    headers[hk.toLowerCase()] = substituteRuntimeString(hv, runtimeVars, false);
+  }
+
+  let bodyStr: string | undefined;
+  if (step.body !== undefined && rawMethod !== 'GET' && rawMethod !== 'HEAD') {
+    const resolvedBody = substituteRuntimeBody(step.body, runtimeVars);
+    bodyStr = typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody);
+    if (!('content-type' in headers)) {
+      headers['content-type'] = 'application/json';
     }
-    req.end();
+  }
+
+  const pinned = await verifyTargetAddressPreConnect(
+    targetUrl.toString(),
+    policy.safety,
+    policy.target.environment,
+  );
+  const res = await dispatchPinnedHttpRequest({
+    url: targetUrl,
+    method: rawMethod,
+    headers,
+    ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+    timeoutMs: policy.safety.timeoutMs,
+    maxResponseBytes: policy.safety.maxResponseBytes,
+    pinnedAddress: pinned,
+    tlsOptions,
   });
+
+  const okStatuses = step.expectedStatus ?? [200, 201, 202, 204];
+  if (!okStatuses.includes(res.status)) {
+    if (kind === 'setup') {
+      throw new CliUsageError(
+        `Setup step "${step.id}" (${rawMethod} ${resolvedPath}) returned HTTP ${String(res.status)}; expected [${okStatuses.join(', ')}].`,
+      );
+    }
+    return;
+  }
+
+  if (step.extract && Object.keys(step.extract).length > 0) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(res.bodyText);
+    } catch {
+      throw new CliUsageError(
+        `Setup step "${step.id}" did not return valid JSON for extract variables.`,
+      );
+    }
+    for (const [varName, jsonPath] of Object.entries(step.extract)) {
+      const lookup = getJsonPathValues(parsedJson, jsonPath);
+      const val = lookup.values[0];
+      if (!lookup.found || val === undefined || val === null) {
+        throw new CliUsageError(
+          `Setup step "${step.id}" could not extract "${varName}" at "${jsonPath}".`,
+        );
+      }
+      runtimeVars[varName] =
+        typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
+          ? String(val)
+          : JSON.stringify(val);
+    }
+  }
 }
 
 function makeErrorResult(
@@ -161,6 +254,7 @@ async function executeSingleTestCase(
   policy: AuthzPolicyDocument,
   limiter: RateLimiter,
   redact: boolean,
+  tlsOptions: TlsRequestOptions,
 ): Promise<ExecutedTestResult> {
   const startMs = Date.now();
   await limiter.waitTurn();
@@ -212,6 +306,7 @@ async function executeSingleTestCase(
         timeoutMs: policy.safety.timeoutMs,
         maxResponseBytes: policy.safety.maxResponseBytes,
         pinnedAddress,
+        tlsOptions,
       });
 
       const isRedirect = response.status >= 300 && response.status < 400;
@@ -330,30 +425,71 @@ export async function executeAuthorizationSuite(
   cases: ResolvedTestCase[],
   secretsMap: Map<string, ResolvedActorMaterial>,
   policy: AuthzPolicyDocument,
-  options: { redact?: boolean } = {},
+  options: { redact?: boolean; openApiIndex?: OpenApiOperationIndex } = {},
 ): Promise<ExecutedTestResult[]> {
   const redact = options.redact ?? true;
-  const limiter = new RateLimiter(policy.safety.rateLimitRps);
-  const results: ExecutedTestResult[] = new Array<ExecutedTestResult>(cases.length);
-  let nextIdx = 0;
+  const tlsOptions = loadTlsRequestOptions(policy.safety.tls);
+  const runtimeVars: Record<string, string> = {};
 
-  const workerCount = Math.min(policy.safety.concurrency, Math.max(1, cases.length));
+  try {
+    for (const step of policy.setup ?? []) {
+      await runLifecycleStep(
+        step,
+        'setup',
+        secretsMap,
+        policy,
+        tlsOptions,
+        runtimeVars,
+        options.openApiIndex,
+      );
+    }
 
-  async function worker(): Promise<void> {
-    while (nextIdx < cases.length) {
-      const current = nextIdx;
-      nextIdx += 1;
-      const tc = cases[current];
-      if (!tc) continue;
-      const actorMat = secretsMap.get(tc.actorId) ?? {
-        headers: {},
-        queryParams: {},
-        secretValues: [],
-      };
-      results[current] = await executeSingleTestCase(tc, actorMat, policy, limiter, redact);
+    const effectiveCases = cases.map((tc) => applyRuntimeVarsToCase(tc, runtimeVars));
+    const limiter = new RateLimiter(policy.safety.rateLimitRps);
+    const results: ExecutedTestResult[] = new Array<ExecutedTestResult>(effectiveCases.length);
+    let nextIdx = 0;
+
+    const workerCount = Math.min(policy.safety.concurrency, Math.max(1, effectiveCases.length));
+
+    async function worker(): Promise<void> {
+      while (nextIdx < effectiveCases.length) {
+        const current = nextIdx;
+        nextIdx += 1;
+        const tc = effectiveCases[current];
+        if (!tc) continue;
+        const actorMat = secretsMap.get(tc.actorId) ?? {
+          headers: {},
+          queryParams: {},
+          secretValues: [],
+        };
+        results[current] = await executeSingleTestCase(
+          tc,
+          actorMat,
+          policy,
+          limiter,
+          redact,
+          tlsOptions,
+        );
+      }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results.sort((a, b) => a.caseId.localeCompare(b.caseId));
+  } finally {
+    for (const step of policy.teardown ?? []) {
+      try {
+        await runLifecycleStep(
+          step,
+          'teardown',
+          secretsMap,
+          policy,
+          tlsOptions,
+          runtimeVars,
+          options.openApiIndex,
+        );
+      } catch {
+        // Best-effort teardown cleanup; never mask primary setup/execution result
+      }
     }
   }
-
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results.sort((a, b) => a.caseId.localeCompare(b.caseId));
 }

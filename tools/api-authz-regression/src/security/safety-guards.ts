@@ -108,74 +108,114 @@ export function isHostAllowlisted(hostname: string, safety: SafetyConfig): boole
   );
 }
 
-export function assertTargetSafetyPreFlight(
-  policy: AuthzPolicyDocument,
-  cases: ResolvedTestCase[],
-  options: { allowMutations?: boolean } = {},
+export function assertUrlSafetyPreFlight(
+  rawUrl: string,
+  safety: SafetyConfig,
+  environment: AllowedEnvironment,
+  label = 'target.baseUrl',
 ): void {
   let parsedUrl: URL;
   try {
-    parsedUrl = new URL(policy.target.baseUrl);
+    parsedUrl = new URL(rawUrl);
   } catch {
-    throw new CliUsageError(`Invalid target.baseUrl "${policy.target.baseUrl}".`);
+    throw new CliUsageError(`Invalid ${label} "${rawUrl}".`);
   }
 
   if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
     throw new CliUsageError(
-      `Unsupported protocol "${parsedUrl.protocol}" in target.baseUrl. Only http: and https: are allowed.`,
+      `Unsupported protocol "${parsedUrl.protocol}" in ${label}. Only http: and https: are allowed.`,
     );
   }
 
   const hostClean = parsedUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!isHostAllowlisted(hostClean, policy.safety)) {
+  if (!isHostAllowlisted(hostClean, safety)) {
     throw new CliUsageError(
-      `Safety refusal: target host "${hostClean}" is not in safety.allowedHosts [${policy.safety.allowedHosts.join(', ')}].`,
+      `Safety refusal: host "${hostClean}" in ${label} is not in safety.allowedHosts [${safety.allowedHosts.join(', ')}].`,
+    );
+  }
+
+  if (/(?:^|\.)(?:prod|production)(?:\.|$)/i.test(hostClean)) {
+    throw new CliUsageError(
+      `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern.`,
     );
   }
 
   const isLoopback = isLoopbackAddress(hostClean);
   if (
     parsedUrl.protocol === 'http:' &&
-    !policy.safety.allowHttpInsecure &&
-    !(isLoopback && LOOPBACK_ENVIRONMENTS.has(policy.target.environment))
+    !safety.allowHttpInsecure &&
+    !(isLoopback && LOOPBACK_ENVIRONMENTS.has(environment))
   ) {
     throw new CliUsageError(
-      `Safety refusal: plain HTTP target "${policy.target.baseUrl}" requires HTTPS or explicit "safety.allowHttpInsecure: true" (non-loopback).`,
+      `Safety refusal: plain HTTP URL "${rawUrl}" (${label}) requires HTTPS or explicit "safety.allowHttpInsecure: true" (non-loopback).`,
     );
   }
 
   if (net.isIP(hostClean) !== 0) {
     if (isCloudMetadataIp(hostClean)) {
       throw new CliUsageError(
-        `Safety refusal: cloud metadata IP "${hostClean}" is always blocked.`,
+        `Safety refusal: cloud metadata IP "${hostClean}" in ${label} is always blocked.`,
       );
     }
     if (
       isPrivateOrLinkLocalIp(hostClean) &&
-      !policy.safety.allowPrivateNetworkHosts &&
-      !(isLoopback && LOOPBACK_ENVIRONMENTS.has(policy.target.environment))
+      !safety.allowPrivateNetworkHosts &&
+      !(isLoopback && LOOPBACK_ENVIRONMENTS.has(environment))
     ) {
       throw new CliUsageError(
-        `Safety refusal: private/link-local IP "${hostClean}" blocked unless "safety.allowPrivateNetworkHosts: true" is declared.`,
+        `Safety refusal: private/link-local IP "${hostClean}" in ${label} blocked unless "safety.allowPrivateNetworkHosts: true" is declared.`,
+      );
+    }
+  }
+}
+
+export function assertTargetSafetyPreFlight(
+  policy: AuthzPolicyDocument,
+  cases: ResolvedTestCase[],
+  options: { allowMutations?: boolean } = {},
+): void {
+  assertUrlSafetyPreFlight(policy.target.baseUrl, policy.safety, policy.target.environment);
+
+  for (const [actorId, actor] of Object.entries(policy.actors)) {
+    if (actor.auth.type === 'oauth2ClientCredentials') {
+      assertUrlSafetyPreFlight(
+        actor.auth.tokenUrl,
+        policy.safety,
+        policy.target.environment,
+        `actors.${actorId}.auth.tokenUrl`,
+      );
+    } else if (actor.auth.type === 'login') {
+      assertUrlSafetyPreFlight(
+        actor.auth.url,
+        policy.safety,
+        policy.target.environment,
+        `actors.${actorId}.auth.url`,
       );
     }
   }
 
-  if (cases.length > policy.safety.maxRequests) {
+  const totalPlannedRequests =
+    cases.length + (policy.setup?.length ?? 0) + (policy.teardown?.length ?? 0);
+  if (totalPlannedRequests > policy.safety.maxRequests) {
     throw new CliUsageError(
-      `Safety refusal: expanded matrix requires ${String(cases.length)} requests, exceeding safety.maxRequests (${String(policy.safety.maxRequests)}).`,
+      `Safety refusal: expanded matrix requires ${String(totalPlannedRequests)} requests, exceeding safety.maxRequests (${String(policy.safety.maxRequests)}).`,
     );
   }
 
   const mutationCases = cases.filter((tc) => WRITE_METHODS.has(tc.method));
-  if (mutationCases.length > 0) {
+  const lifecycleMutations = [...(policy.setup ?? []), ...(policy.teardown ?? [])].filter((s) =>
+    WRITE_METHODS.has(s.method ?? 'POST'),
+  );
+  if (mutationCases.length > 0 || lifecycleMutations.length > 0) {
     if (!policy.safety.allowMutations || !options.allowMutations) {
-      const sample = mutationCases
-        .slice(0, 3)
-        .map((c) => `${c.method} ${c.resolvedPath}`)
-        .join(', ');
+      const sample = [
+        ...mutationCases.slice(0, 2).map((c) => `${c.method} ${c.resolvedPath}`),
+        ...lifecycleMutations
+          .slice(0, 2)
+          .map((s) => `${s.method ?? 'POST'} ${s.path ?? s.operationId ?? s.id}`),
+      ].join(', ');
       throw new CliUsageError(
-        `Safety refusal: matrix includes ${String(mutationCases.length)} write/mutation request(s) (${sample}). Both "safety.allowMutations: true" in policy AND "--allow-mutations" CLI flag are required.`,
+        `Safety refusal: execution includes ${String(mutationCases.length + lifecycleMutations.length)} write/mutation request(s) (${sample}). Both "safety.allowMutations: true" in policy AND "--allow-mutations" CLI flag are required.`,
       );
     }
   }

@@ -12,7 +12,10 @@ export interface HttpResponseCapture {
   latencyMs: number;
 }
 
-function getJsonPathValues(root: unknown, rawPath: string): { found: boolean; values: unknown[] } {
+export function getJsonPathValues(
+  root: unknown,
+  rawPath: string,
+): { found: boolean; values: unknown[] } {
   const cleaned = rawPath.trim().replace(/^\$\.?/, '');
   if (!cleaned) {
     return { found: true, values: [root] };

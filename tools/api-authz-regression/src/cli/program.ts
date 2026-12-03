@@ -1,5 +1,5 @@
 import { Command, CommanderError } from 'commander';
-import { resolveAllActorSecrets } from '../auth/auth-provider.js';
+import { resolveAllActorAuthMaterial } from '../auth/auth-provider.js';
 import { loadPolicyFile } from '../config/policy-loader.js';
 import { AuthzError, CliUsageError } from '../domain/errors.js';
 import { TOOL_VERSION, type AuthzPolicyDocument, type QualityGateConfig } from '../domain/types.js';
@@ -356,9 +356,10 @@ export function createCliProgram(io: CliIo): {
       allowMutations: Boolean(rawOpts.allowMutations),
     });
 
-    const secretsMap = resolveAllActorSecrets(effectivePolicy.actors);
+    const secretsMap = await resolveAllActorAuthMaterial(effectivePolicy.actors, effectivePolicy);
     const results = await executeAuthorizationSuite(matrix.cases, secretsMap, effectivePolicy, {
       redact: base.redact,
+      ...(loadedOpenApi?.index ? { openApiIndex: loadedOpenApi.index } : {}),
     });
 
     const qualityGate: QualityGateConfig = {

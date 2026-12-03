@@ -1,4 +1,8 @@
-export { buildSafeReproductionHint, resolveAllActorSecrets } from './auth/auth-provider.js';
+export {
+  buildSafeReproductionHint,
+  resolveAllActorAuthMaterial,
+  resolveAllActorSecrets,
+} from './auth/auth-provider.js';
 export type { ResolvedActorMaterial } from './auth/auth-provider.js';
 export { loadCliConfig, DEFAULT_CONFIG_FILENAMES } from './cli/config-loader.js';
 export type { AuthzCheckConfig, LoadedCliConfig } from './cli/config-loader.js';
@@ -27,6 +31,7 @@ export type {
   ExpectedDecision,
   FailureType,
   HttpVerb,
+  LifecycleStep,
   OpenApiOperationIndex,
   OpenApiOperationInfo,
   PolicyAction,
@@ -39,6 +44,7 @@ export type {
   ResolvedTestCase,
   ResourceDefinition,
   SafetyConfig,
+  TlsConfig,
   UncoveredOperationEntry,
 } from './domain/types.js';
 export {
@@ -73,6 +79,8 @@ export { renderMarkdownReport, renderPlanMarkdown } from './reporters/markdown-r
 export { renderPlanTerminal, renderTerminalReport } from './reporters/terminal-reporter.js';
 export { evaluateResponseAssertions } from './runner/assertions.js';
 export type { HttpResponseCapture } from './runner/assertions.js';
+export { dispatchPinnedHttpRequest, loadTlsRequestOptions } from './runner/http-client.js';
+export type { RawHttpResponse, TlsRequestOptions } from './runner/http-client.js';
 export { executeAuthorizationSuite } from './runner/http-executor.js';
 export { RateLimiter } from './runner/rate-limiter.js';
 export { buildAuthzReport, evaluateQualityGate } from './runner/report-builder.js';

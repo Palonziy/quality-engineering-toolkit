@@ -91,7 +91,7 @@ export function renderHtmlReport(
       <div class="kpi"><div class="lbl">BOLA / Cross-Tenant</div><div class="val ${metrics.bolaFailures + metrics.crossTenantFailures > 0 ? 'v-red' : ''}">${String(metrics.bolaFailures)} / ${String(metrics.crossTenantFailures)}</div></div>
       <div class="kpi"><div class="lbl">BFLA / AuthN</div><div class="val">${String(metrics.bflaFailures)} / ${String(metrics.authnFailures)}</div></div>
       <div class="kpi"><div class="lbl">Runtime Errors</div><div class="val ${metrics.errorCases > 0 ? 'v-yellow' : ''}">${String(metrics.errorCases)}</div></div>
-      <div class="kpi"><div class="lbl">OpenAPI Coverage</div><div class="val">${metrics.openApiCoveragePercent !== null ? `${metrics.openApiCoveragePercent.toFixed(1)}%` : 'n/a'}</div></div>
+      <div class="kpi"><div class="lbl">OpenAPI Coverage (Depth)</div><div class="val">${metrics.openApiCoveragePercent !== null ? `${metrics.openApiCoveragePercent.toFixed(1)}% (${(metrics.openApiDepthCoveragePercent ?? 0).toFixed(1)}%)` : 'n/a'}</div></div>
     </div>
 
     ${

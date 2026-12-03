@@ -136,6 +136,9 @@ export function buildAuthzReport(context: {
     openApiOperationsTotal: coverage ? coverage.totalOperations : null,
     openApiOperationsCovered: coverage ? coverage.coveredOperations : null,
     openApiCoveragePercent: coverage ? coverage.coveragePercent : null,
+    openApiDepthCoveredOperations: coverage ? coverage.depthCoveredOperations : null,
+    openApiDepthCoveragePercent: coverage ? coverage.depthCoveragePercent : null,
+    openApiShallowOperations: coverage ? coverage.shallowOperations : null,
     durationMs: Math.max(0, Math.round(context.durationMs)),
   };
 

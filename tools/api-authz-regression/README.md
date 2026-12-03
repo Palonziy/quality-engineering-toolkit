@@ -20,10 +20,11 @@ Authorization bugs frequently slip past functional happy-path suites during cont
 
 ## Core Capabilities
 
-- **Declarative Actor–Resource–Action Matrices:** YAML/JSON policies supporting role inheritance (`inherits` with cycle rejection), multi-role rules, object `ownerActor` bindings, multi-tenant namespaces, and deterministic conflict detection.
-- **OpenAPI 3.0 & 3.1 Aware:** Maps `operationId` or `(method, path)`, validates required parameters, respects operation `security` overrides (`security: []`), and flags **uncovered OpenAPI operations** (`--fail-on-uncovered-operations`).
-- **True Assertion & Trap Detection:** Separates authentication failures (`401`) from authorization denials (`403`/`404`), catches **soft-200 HTML login traps**, checks `Content-Type`, validates JSON fields (`jsonEquals`), and detects forbidden property leaks (`forbiddenResponseFields`, API3 BOPLA).
-- **Safe-by-Default Execution:** Mandatory `safety.allowedHosts`, blocks `production` targets, enforces TLS verification, blocks metadata/private IPs against SSRF/DNS-rebinding, uses `redirect: 'manual'`, caps requests/concurrency/rate/response size, and refuses writes (`POST`/`PUT`/`PATCH`/`DELETE`) without explicit opt-in (`safety.allowMutations: true` + `--allow-mutations`).
+- **Declarative Actor–Resource–Action Matrices:** YAML/JSON policies supporting role inheritance (`inherits` with cycle rejection), multi-file `includes`, multi-role rules, object `ownerActor` bindings, multi-tenant namespaces, and deterministic conflict detection.
+- **Dynamic Authentication & Stateful Fixtures:** Supports static credentials (`bearer`, `basic`, `apiKey`, `customHeaders`), OAuth2 `client_credentials`, dynamic HTTP `login` (JSON token extraction + `Set-Cookie` capture), and stateful `setup` -> `extract` -> test -> `teardown` resource lifecycles.
+- **OpenAPI 3.0 & 3.1 Aware:** Scaffolds starter policies with `authz-check init --openapi`, respects `servers[].url` base paths, resolves safe local sibling `$ref` pointers, validates required parameters, and tracks both endpoint hit coverage and **depth-aware (`allow` + `deny`) coverage**.
+- **True Assertion & Trap Detection:** Separates authentication failures (`401`) from authorization denials (`403`/`404`), catches **soft-200 HTML login traps**, checks `Content-Type`, validates JSON fields (`jsonEquals` across all matching array items), and detects forbidden property leaks (`forbiddenResponseFields`, API3 BOPLA).
+- **Safe-by-Default Execution:** Mandatory `safety.allowedHosts`, blocks `production` targets, enforces pinned DNS IP resolution against TOCTOU rebinding, blocks IPv4/IPv6 metadata and private IPs, supports custom CA/mTLS (`safety.tls`), enforces same-origin redirect guards, and refuses writes (`POST`/`PUT`/`PATCH`/`DELETE`) without double opt-in (`safety.allowMutations: true` + `--allow-mutations`).
 - **Redacted Multi-Format Reporting:** Terminal, versioned JSON (`schemaVersion: "1.0.0"`), PR-friendly Markdown, offline HTML dashboard (`--format html`), and GitHub Action ([action.yml](action.yml)) annotations & sticky PR comments.
 
 ## Requirements
@@ -136,6 +137,7 @@ policies:
 ## CLI Usage
 
 ```text
+authz-check init     [--openapi <spec>] [--output authz-policy.yaml] [--overwrite]
 authz-check validate --policy <file> [--openapi <spec>] [--fail-on-uncovered-operations]
 authz-check plan     --policy <file> [--openapi <spec>] [--format terminal|json|markdown]
 authz-check run      --policy <file> [--openapi <spec>] [--format terminal|json|markdown|html]

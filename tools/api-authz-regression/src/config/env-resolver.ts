@@ -11,10 +11,17 @@ export interface EnvResolutionContext {
  * Resolves ${VAR} references inside non-secret configuration fields (baseUrl, IDs, query params).
  * Records all missing variable names without throwing on the first miss so pre-flight reports all gaps cleanly.
  */
-export function resolveEnvPlaceholders(rawValue: string, ctx: EnvResolutionContext): string {
-  return rawValue.replace(ENV_PLACEHOLDER_REGEX, (_full, varName: string) => {
+export function resolveEnvPlaceholders(
+  rawValue: string,
+  ctx: EnvResolutionContext,
+  deferredVars?: ReadonlySet<string>,
+): string {
+  return rawValue.replace(ENV_PLACEHOLDER_REGEX, (full, varName: string) => {
     const val = ctx.env[varName];
     if (val === undefined || val === '') {
+      if (deferredVars?.has(varName)) {
+        return full;
+      }
       ctx.missingVars.add(varName);
       return '';
     }

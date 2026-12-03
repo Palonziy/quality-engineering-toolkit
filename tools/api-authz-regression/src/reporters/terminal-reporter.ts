@@ -94,7 +94,7 @@ export function renderTerminalReport(
     lines.push(
       row(
         'OpenAPI policy coverage:',
-        `${String(metrics.openApiOperationsCovered ?? 0)}/${String(metrics.openApiOperationsTotal)} (${(metrics.openApiCoveragePercent ?? 0).toFixed(2)}%)`,
+        `${String(metrics.openApiOperationsCovered ?? 0)}/${String(metrics.openApiOperationsTotal)} (${(metrics.openApiCoveragePercent ?? 0).toFixed(2)}%) | depth (allow+deny): ${String(metrics.openApiDepthCoveredOperations ?? 0)}/${String(metrics.openApiOperationsTotal)} (${(metrics.openApiDepthCoveragePercent ?? 0).toFixed(2)}%)`,
       ),
     );
   }

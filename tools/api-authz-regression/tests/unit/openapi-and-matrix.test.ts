@@ -1,9 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parsePolicyContent } from '../../src/config/policy-loader.js';
 import { CliUsageError, InputFileError } from '../../src/domain/errors.js';
 import { buildAuthorizationMatrix } from '../../src/matrix/matrix-builder.js';
 import { computeOpenApiCoverage } from '../../src/openapi/coverage.js';
-import { parseOpenApiContent } from '../../src/openapi/openapi-loader.js';
+import { loadOpenApiFile, parseOpenApiContent } from '../../src/openapi/openapi-loader.js';
 
 const OPENAPI_31_YAML = `
 openapi: 3.1.0
@@ -170,5 +173,98 @@ policies:
       { TOK: 'secret_tok' },
     );
     expect(() => buildAuthorizationMatrix(traversalPolicy.policy)).toThrow(CliUsageError);
+  });
+
+  it('extracts OpenAPI servers[].url base path, resolves safe local sibling $refs, and computes depth coverage', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'authz-oas-'));
+    try {
+      const schemaPath = path.join(tempDir, 'common.yaml');
+      fs.writeFileSync(
+        schemaPath,
+        `
+InvoiceResponse:
+  description: Invoice object
+`,
+        'utf8',
+      );
+      const specPath = path.join(tempDir, 'api.yaml');
+      fs.writeFileSync(
+        specPath,
+        `
+openapi: 3.0.3
+info: { title: ServerTest, version: '1.0' }
+servers:
+  - url: https://api.example.test/v2
+security:
+  - BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth: { type: http, scheme: bearer }
+paths:
+  /invoices/{id}:
+    get:
+      operationId: getInv
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          $ref: './common.yaml#/InvoiceResponse'
+`,
+        'utf8',
+      );
+
+      const loaded = await loadOpenApiFile(specPath);
+      expect(loaded.index.serverBasePath).toBe('/v2');
+
+      const { policy } = parsePolicyContent(
+        `
+version: 1
+target: { baseUrl: https://staging.example.test, environment: staging }
+safety: { allowedHosts: [staging.example.test] }
+actors:
+  userA: { roles: [user], auth: { type: bearer, tokenEnv: TOK_A } }
+resources:
+  inv:
+    operationId: getInv
+    parameters: { path: { id: inv-1 } }
+policies:
+  - id: shallow-allow-only
+    actors: [userA]
+    resources: [inv]
+    action: read
+    expected: allow
+    expectedStatus: [200]
+`,
+        'srv.yaml',
+        { TOK_A: 'tok_a' },
+      );
+
+      const { cases } = buildAuthorizationMatrix(policy, loaded.index);
+      expect(cases[0]?.fullUrl).toBe('https://staging.example.test/v2/invoices/inv-1');
+
+      const shallowCov = computeOpenApiCoverage(loaded.index, cases);
+      expect(shallowCov.coveredOperations).toBe(1);
+      expect(shallowCov.depthCoveredOperations).toBe(0);
+      expect(shallowCov.shallowOperations).toBe(1);
+
+      const escapeSpec = path.join(tempDir, 'escape.yaml');
+      fs.writeFileSync(
+        escapeSpec,
+        `
+openapi: 3.0.3
+info: { title: Escape, version: '1.0' }
+paths:
+  /x:
+    get:
+      responses:
+        '200':
+          $ref: '../outside.yaml#/Resp'
+`,
+        'utf8',
+      );
+      await expect(loadOpenApiFile(escapeSpec)).rejects.toThrow(InputFileError);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
