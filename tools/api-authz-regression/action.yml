@@ -1,0 +1,220 @@
+name: 'API Authorization Regression Tester'
+description: 'Execute deterministic YAML + OpenAPI Actor-Resource-Action authorization regression matrices (BOLA, BFLA, cross-tenant) in authorized CI environments.'
+author: 'Quality Engineering Toolkit Contributors'
+
+branding:
+  icon: 'lock'
+  color: 'blue'
+
+inputs:
+  policy-path:
+    description: 'Path to authz-policy.yaml / .json file'
+    required: true
+  openapi-path:
+    description: 'Optional path to OpenAPI 3.0/3.1 YAML/JSON file'
+    required: false
+    default: ''
+  config:
+    description: 'Optional path to .authzcheckrc.json'
+    required: false
+    default: ''
+  allow-mutations:
+    description: 'Allow write methods (POST/PUT/PATCH/DELETE) when safety.allowMutations is also true in policy'
+    required: false
+    default: 'false'
+  fail-on-regression:
+    description: 'Exit non-zero if any authorization regression fails (true/false)'
+    required: false
+    default: 'true'
+  fail-on-uncovered-operations:
+    description: 'Fail if OpenAPI operations lack authorization policy rules (true/false)'
+    required: false
+    default: 'false'
+  fail-on-error:
+    description: 'Fail if execution/network/safety errors occur (true/false)'
+    required: false
+    default: 'true'
+  post-summary:
+    description: 'Append Markdown report to GitHub Step Summary (true/false)'
+    required: false
+    default: 'true'
+  emit-annotations:
+    description: 'Emit workflow error/warning annotations (true/false)'
+    required: false
+    default: 'true'
+  pr-comment:
+    description: 'Create/update sticky PR comment (requires pull-requests: write)'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token when pr-comment is true'
+    required: false
+    default: ${{ github.token }}
+  html-output:
+    description: 'Optional path to write offline HTML dashboard report'
+    required: false
+    default: ''
+
+outputs:
+  passed-cases:
+    description: 'Number of passing policy checks'
+    value: ${{ steps.run-authz.outputs.passed-cases }}
+  failed-cases:
+    description: 'Number of authorization regressions detected'
+    value: ${{ steps.run-authz.outputs.failed-cases }}
+  bola-failures:
+    description: 'BOLA failure count (API1)'
+    value: ${{ steps.run-authz.outputs.bola-failures }}
+  bfla-failures:
+    description: 'BFLA failure count (API5)'
+    value: ${{ steps.run-authz.outputs.bfla-failures }}
+  cross-tenant-failures:
+    description: 'Cross-tenant failure count'
+    value: ${{ steps.run-authz.outputs.cross-tenant-failures }}
+  openapi-coverage-percent:
+    description: 'OpenAPI endpoint policy coverage percentage'
+    value: ${{ steps.run-authz.outputs.openapi-coverage-percent }}
+  gate-passed:
+    description: 'Whether CI quality gate passed (true/false)'
+    value: ${{ steps.run-authz.outputs.gate-passed }}
+  exit-code:
+    description: 'Exit code returned by authz-check'
+    value: ${{ steps.run-authz.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build API Authorization Regression Tester
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f "dist/cli/bin.js" ]; then
+          npm ci --no-audit --no-fund
+          npm run build
+        elif [ ! -d "node_modules" ]; then
+          npm ci --omit=dev --no-audit --no-fund
+        fi
+
+    - name: Run authz-check
+      id: run-authz
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_POLICY_PATH: ${{ inputs.policy-path }}
+        INPUT_OPENAPI_PATH: ${{ inputs.openapi-path }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_ALLOW_MUTATIONS: ${{ inputs.allow-mutations }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        INPUT_FAIL_ON_UNCOVERED: ${{ inputs.fail-on-uncovered-operations }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        INPUT_POST_SUMMARY: ${{ inputs.post-summary }}
+        INPUT_EMIT_ANNOTATIONS: ${{ inputs.emit-annotations }}
+        INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_HTML_OUTPUT: ${{ inputs.html-output }}
+      run: |
+        set +e
+        BIN="${ACTION_PATH}/dist/cli/bin.js"
+        ARGS=(run --policy "$INPUT_POLICY_PATH")
+
+        [ -n "$INPUT_OPENAPI_PATH" ] && ARGS+=(--openapi "$INPUT_OPENAPI_PATH")
+        [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
+        [ "$INPUT_ALLOW_MUTATIONS" = "true" ] && ARGS+=(--allow-mutations)
+        [ "$INPUT_FAIL_ON_REGRESSION" = "false" ] && ARGS+=(--no-fail-on-regression)
+        [ "$INPUT_FAIL_ON_UNCOVERED" = "true" ] && ARGS+=(--fail-on-uncovered-operations)
+        [ "$INPUT_FAIL_ON_ERROR" = "false" ] && ARGS+=(--no-fail-on-error)
+
+        JSON_OUT=$(node -e '
+          const os = require("node:os");
+          const path = require("node:path");
+          const base = process.env.RUNNER_TEMP || os.tmpdir();
+          console.log(path.join(base, "authz-check-" + process.pid + "-" + Date.now() + ".json"));
+        ')
+        export JSON_OUT
+        node "$BIN" "${ARGS[@]}" --format json --output "$JSON_OUT" --overwrite
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ] || [ "$EXIT_CODE" -eq 2 ]; then
+          node -e "
+            const fs = require('fs');
+            const r = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              const lines = [
+                'passed-cases=' + r.metrics.passedCases,
+                'failed-cases=' + r.metrics.failedCases,
+                'bola-failures=' + r.metrics.bolaFailures,
+                'bfla-failures=' + r.metrics.bflaFailures,
+                'cross-tenant-failures=' + r.metrics.crossTenantFailures,
+                'openapi-coverage-percent=' + (r.metrics.openApiCoveragePercent ?? ''),
+                'gate-passed=' + r.qualityGate.passed,
+                'exit-code=' + process.argv[2],
+              ];
+              fs.appendFileSync(out, lines.join('\n') + '\n');
+            }
+          " "$JSON_OUT" "$EXIT_CODE"
+
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { pathToFileURL } from 'node:url';
+
+            const actionRoot = process.env.ACTION_PATH;
+            const distIndexUrl = pathToFileURL(path.join(actionRoot, 'dist/index.js')).href;
+            const {
+              renderMarkdownReport,
+              renderGithubAnnotations,
+              renderHtmlReport,
+              writeOutputFile,
+              extractPullRequestNumber,
+              upsertPullRequestComment,
+            } = await import(distIndexUrl);
+
+            const report = JSON.parse(fs.readFileSync(process.env.JSON_OUT, 'utf8'));
+
+            if (process.env.INPUT_POST_SUMMARY === 'true' && process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, renderMarkdownReport(report), 'utf8');
+            }
+
+            if (process.env.INPUT_EMIT_ANNOTATIONS === 'true') {
+              process.stdout.write(renderGithubAnnotations(report));
+            }
+
+            if (process.env.INPUT_HTML_OUTPUT) {
+              try {
+                const htmlTarget = path.resolve(process.env.INPUT_HTML_OUTPUT);
+                fs.mkdirSync(path.dirname(htmlTarget), { recursive: true });
+                writeOutputFile(htmlTarget, renderHtmlReport(report), { overwrite: true });
+              } catch (err) {
+                console.warn('Warning: could not write HTML output: ' + (err instanceof Error ? err.message : String(err)));
+              }
+            }
+
+            if (process.env.INPUT_PR_COMMENT === 'true') {
+              const prNum = extractPullRequestNumber(process.env.GITHUB_EVENT_PATH || '');
+              const repo = process.env.GITHUB_REPOSITORY || '';
+              const token = process.env.INPUT_GITHUB_TOKEN || '';
+              if (prNum && repo && token) {
+                try {
+                  const res = await upsertPullRequestComment({
+                    repository: repo,
+                    prNumber: prNum,
+                    token,
+                    body: renderMarkdownReport(report),
+                    apiBaseUrl: process.env.GITHUB_API_URL || 'https://api.github.com',
+                  });
+                  console.log('PR comment ' + res.action + ' (#' + res.commentId + ').');
+                } catch (err) {
+                  console.warn('Warning: could not post PR comment: ' + (err instanceof Error ? err.message : String(err)));
+                }
+              }
+            }
+          "
+        else
+          if [ -n "$GITHUB_OUTPUT" ]; then
+            echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+        rm -f "$JSON_OUT"
+        exit "$EXIT_CODE"

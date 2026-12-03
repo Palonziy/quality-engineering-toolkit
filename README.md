@@ -21,6 +21,7 @@ Each tool in `tools/` is designed as a standalone product:
 | --- | --- | --- | --- | --- | --- |
 | **Playwright Flake Analyzer** | Test Reliability & Diagnostics | `pw-flake` | Active (`0.1.1`) | [Palonziy/playwright-flake-analyzer](https://github.com/Palonziy/playwright-flake-analyzer) | [`tools/playwright-flake-analyzer`](tools/playwright-flake-analyzer/README.md) |
 | **API Rate Limit Inspector** | API Reliability & HTTP 429 Forensics | `rate-inspect` | Active (`0.1.0`) | [Palonziy/api-rate-limit-inspector](https://github.com/Palonziy/api-rate-limit-inspector) | [`tools/api-rate-limit-inspector`](tools/api-rate-limit-inspector/README.md) |
+| **API Authorization Regression Tester** | API Security & AuthZ Regression | `authz-check` | Active (`0.1.0`) | [Palonziy/api-authz-regression](https://github.com/Palonziy/api-authz-regression) | [`tools/api-authz-regression`](tools/api-authz-regression/README.md) |
 
 ### Playwright Flake Analyzer (`pw-flake`)
 
@@ -34,6 +35,12 @@ Local-first CLI, TypeScript library, and GitHub Action for forensic analysis of 
 
 See the [API Rate Limit Inspector README](tools/api-rate-limit-inspector/README.md) for installation, adapters, CI quality gates, and examples.
 
+### API Authorization Regression Tester (`authz-check`)
+
+Configuration-driven CLI, TypeScript library, and GitHub Action for deterministic API authorization regression testing across BOLA (OWASP API1), BFLA (OWASP API5), cross-tenant isolation, and OpenAPI endpoint coverage with SSRF, DNS-pinning, and token-redaction safeguards.
+
+See the [API Authorization Regression Tester README](tools/api-authz-regression/README.md) for `init`, policy matrices, CI quality gates, and examples.
+
 ## Repository Layout
 
 ```text
@@ -45,7 +52,8 @@ quality-engineering-toolkit/
 │   └── engineering-standards/   # Shared engineering, security, and testing standards
 ├── tools/
 │   ├── playwright-flake-analyzer/   # Standalone product package
-│   └── api-rate-limit-inspector/    # Standalone product package
+│   ├── api-rate-limit-inspector/    # Standalone product package
+│   └── api-authz-regression/        # Standalone product package
 └── README.md
 ```
 
