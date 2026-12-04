@@ -1,0 +1,77 @@
+{
+  "name": "api-consistency-probe",
+  "version": "0.1.0",
+  "description": "Local-first CLI, TypeScript library, and CI quality gate for verifying API read-after-write consistency, measuring multi-surface convergence latencies, detecting monotonicity/stale-version regressions, and enforcing freshness SLOs.",
+  "keywords": [
+    "eventual-consistency",
+    "read-after-write",
+    "cqrs",
+    "api-testing",
+    "consistency-testing",
+    "slo",
+    "latency",
+    "reliability",
+    "sdet",
+    "ci",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "Quality Engineering Toolkit Contributors",
+  "homepage": "https://github.com/Palonziy/api-consistency-probe#readme",
+  "bugs": {
+    "url": "https://github.com/Palonziy/api-consistency-probe/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Palonziy/api-consistency-probe.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "consistency-probe": "./dist/cli/bin.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.4",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}

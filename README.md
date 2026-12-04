@@ -22,6 +22,7 @@ Each tool in `tools/` is designed as a standalone product:
 | **Playwright Flake Analyzer** | Test Reliability & Diagnostics | `pw-flake` | Active (`0.1.1`) | [Palonziy/playwright-flake-analyzer](https://github.com/Palonziy/playwright-flake-analyzer) | [`tools/playwright-flake-analyzer`](tools/playwright-flake-analyzer/README.md) |
 | **API Rate Limit Inspector** | API Reliability & HTTP 429 Forensics | `rate-inspect` | Active (`0.1.0`) | [Palonziy/api-rate-limit-inspector](https://github.com/Palonziy/api-rate-limit-inspector) | [`tools/api-rate-limit-inspector`](tools/api-rate-limit-inspector/README.md) |
 | **API Authorization Regression Tester** | API Security & AuthZ Regression | `authz-check` | Active (`0.1.0`) | [Palonziy/api-authz-regression](https://github.com/Palonziy/api-authz-regression) | [`tools/api-authz-regression`](tools/api-authz-regression/README.md) |
+| **API Consistency Probe** | Distributed Consistency & SLO Testing | `consistency-probe` | Active (`0.1.0`) | [Palonziy/api-consistency-probe](https://github.com/Palonziy/api-consistency-probe) | [`tools/api-consistency-probe`](tools/api-consistency-probe/README.md) |
 
 ### Playwright Flake Analyzer (`pw-flake`)
 
@@ -41,6 +42,12 @@ Configuration-driven CLI, TypeScript library, and GitHub Action for deterministi
 
 See the [API Authorization Regression Tester README](tools/api-authz-regression/README.md) for `init`, policy matrices, CI quality gates, and examples.
 
+### API Consistency Probe (`consistency-probe`)
+
+Local-first CLI, TypeScript library, and GitHub Action for verifying API read-after-write consistency across multiple independent read surfaces (detail, list, search, projections, and 202 async jobs), measuring monotonic convergence latencies (`P50`/`P90`/`P95`/`P99`), detecting stale-version regressions, comparing release baselines, and enforcing freshness SLO gates.
+
+See the [API Consistency Probe README](tools/api-consistency-probe/README.md) for `init`, policy schemas, GraphQL/search read probes, release baseline comparison, and CI integration.
+
 ## Repository Layout
 
 ```text
@@ -53,7 +60,8 @@ quality-engineering-toolkit/
 ├── tools/
 │   ├── playwright-flake-analyzer/   # Standalone product package
 │   ├── api-rate-limit-inspector/    # Standalone product package
-│   └── api-authz-regression/        # Standalone product package
+│   ├── api-authz-regression/        # Standalone product package
+│   └── api-consistency-probe/       # Standalone product package
 └── README.md
 ```
 

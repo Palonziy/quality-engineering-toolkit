@@ -1,0 +1,228 @@
+name: 'API Consistency Probe'
+description: 'Verify API read-after-write consistency, measure multi-surface convergence latencies (P50/P95/P99), detect monotonicity regressions, and enforce freshness SLOs.'
+author: 'Quality Engineering Toolkit Contributors'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  config-path:
+    description: 'Path to consistency.yaml / .json config file'
+    required: true
+  allow-writes:
+    description: 'Authorize configured write/cleanup operations (requires write.enabled=true in config)'
+    required: false
+    default: 'false'
+  samples:
+    description: 'Optional override for number of samples'
+    required: false
+    default: ''
+  baseline-json:
+    description: 'Optional baseline consistency report JSON path to run comparison'
+    required: false
+    default: ''
+  max-p95-delta-ms:
+    description: 'Optional max P95 degradation threshold (ms) during baseline compare'
+    required: false
+    default: ''
+  post-summary:
+    description: 'Append Markdown report to GitHub Step Summary (true/false)'
+    required: false
+    default: 'true'
+  emit-annotations:
+    description: 'Emit workflow error/warning annotations (true/false)'
+    required: false
+    default: 'true'
+  pr-comment:
+    description: 'Create/update sticky PR comment (requires pull-requests: write)'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token when pr-comment is true'
+    required: false
+    default: ${{ github.token }}
+  json-output:
+    description: 'Optional path to save JSON report artifact'
+    required: false
+    default: ''
+  html-output:
+    description: 'Optional path to write standalone HTML timeline dashboard'
+    required: false
+    default: ''
+
+outputs:
+  gate-passed:
+    description: 'Whether quality gate passed (true/false)'
+    value: ${{ steps.run-probe.outputs.gate-passed }}
+  failed-writes:
+    description: 'Number of failed write triggers'
+    value: ${{ steps.run-probe.outputs.failed-writes }}
+  total-requests:
+    description: 'Total HTTP requests executed'
+    value: ${{ steps.run-probe.outputs.total-requests }}
+  exit-code:
+    description: 'Exit code returned by consistency-probe'
+    value: ${{ steps.run-probe.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build API Consistency Probe
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f "dist/cli/bin.js" ]; then
+          npm ci --no-audit --no-fund
+          npm run build
+        elif [ ! -d "node_modules" ]; then
+          npm ci --omit=dev --no-audit --no-fund
+        fi
+
+    - name: Run consistency-probe
+      id: run-probe
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_CONFIG_PATH: ${{ inputs.config-path }}
+        INPUT_ALLOW_WRITES: ${{ inputs.allow-writes }}
+        INPUT_SAMPLES: ${{ inputs.samples }}
+        INPUT_BASELINE_JSON: ${{ inputs.baseline-json }}
+        INPUT_MAX_P95_DELTA: ${{ inputs.max-p95-delta-ms }}
+        INPUT_POST_SUMMARY: ${{ inputs.post-summary }}
+        INPUT_EMIT_ANNOTATIONS: ${{ inputs.emit-annotations }}
+        INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_JSON_OUTPUT: ${{ inputs.json-output }}
+        INPUT_HTML_OUTPUT: ${{ inputs.html-output }}
+      run: |
+        set +e
+        BIN="${ACTION_PATH}/dist/cli/bin.js"
+        ARGS=(run "$INPUT_CONFIG_PATH")
+        [ "$INPUT_ALLOW_WRITES" = "true" ] && ARGS+=(--allow-writes)
+        [ -n "$INPUT_SAMPLES" ] && ARGS+=(--samples "$INPUT_SAMPLES")
+
+        JSON_OUT=$(node -e '
+          const os = require("node:os");
+          const path = require("node:path");
+          const base = process.env.RUNNER_TEMP || os.tmpdir();
+          console.log(path.join(base, "consistency-probe-" + process.pid + "-" + Date.now() + ".json"));
+        ')
+        export JSON_OUT
+        node "$BIN" "${ARGS[@]}" --format json --output "$JSON_OUT" --overwrite
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ] || [ "$EXIT_CODE" -eq 2 ]; then
+          CMP_MD_OUT=""
+          if [ -n "$INPUT_BASELINE_JSON" ]; then
+            export CMP_MD_OUT="${JSON_OUT}.cmp.md"
+            CMP_ARGS=(compare "$INPUT_BASELINE_JSON" "$JSON_OUT" --format markdown --output "$CMP_MD_OUT" --overwrite)
+            [ -n "$INPUT_MAX_P95_DELTA" ] && CMP_ARGS+=(--max-p95-delta-ms "$INPUT_MAX_P95_DELTA")
+            node "$BIN" "${CMP_ARGS[@]}"
+            CMP_EXIT=$?
+            if [ -f "$CMP_MD_OUT" ]; then
+              cat "$CMP_MD_OUT"
+            fi
+            if [ "$CMP_EXIT" -ne 0 ] && [ "$EXIT_CODE" -eq 0 ]; then
+              EXIT_CODE="$CMP_EXIT"
+            fi
+          fi
+
+          node -e "
+            const fs = require('fs');
+            const r = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+            const finalExit = Number(process.argv[2]);
+            const gatePassed = Boolean(r.qualityGate && r.qualityGate.passed) && finalExit === 0;
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              fs.appendFileSync(out, [
+                'gate-passed=' + String(gatePassed),
+                'failed-writes=' + String(r.scenario.failedWrites),
+                'total-requests=' + String(r.scenario.totalHttpRequests),
+                'exit-code=' + String(finalExit),
+              ].join('\n') + '\n');
+            }
+          " "$JSON_OUT" "$EXIT_CODE"
+          OUT_WRITE_EXIT=$?
+          if [ "$OUT_WRITE_EXIT" -ne 0 ] && [ "$EXIT_CODE" -eq 0 ]; then
+            EXIT_CODE="$OUT_WRITE_EXIT"
+          fi
+
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { pathToFileURL } from 'node:url';
+
+            const actionRoot = process.env.ACTION_PATH;
+            const distIndexUrl = pathToFileURL(path.join(actionRoot, 'dist/index.js')).href;
+            const {
+              renderConsistencyMarkdownReport,
+              renderConsistencyHtmlReport,
+              renderGithubAnnotations,
+              writeOutputFile,
+              extractPullRequestNumber,
+              upsertPullRequestComment,
+            } = await import(distIndexUrl);
+
+            const report = JSON.parse(fs.readFileSync(process.env.JSON_OUT, 'utf8'));
+            let mdBody = renderConsistencyMarkdownReport(report);
+            if (process.env.CMP_MD_OUT && fs.existsSync(process.env.CMP_MD_OUT)) {
+              mdBody += '\n---\n\n' + fs.readFileSync(process.env.CMP_MD_OUT, 'utf8');
+            }
+
+            if (process.env.INPUT_POST_SUMMARY === 'true' && process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, mdBody, 'utf8');
+            }
+            if (process.env.INPUT_EMIT_ANNOTATIONS === 'true') {
+              process.stdout.write(renderGithubAnnotations(report));
+            }
+            const protectedInputs = [process.env.INPUT_CONFIG_PATH, process.env.INPUT_BASELINE_JSON].filter(Boolean);
+            if (process.env.INPUT_JSON_OUTPUT) {
+              const target = path.resolve(process.env.INPUT_JSON_OUTPUT);
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              writeOutputFile(target, JSON.stringify(report, null, 2) + '\n', {
+                overwrite: true,
+                protectedInputPaths: protectedInputs,
+              });
+            }
+            if (process.env.INPUT_HTML_OUTPUT) {
+              const target = path.resolve(process.env.INPUT_HTML_OUTPUT);
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              writeOutputFile(target, renderConsistencyHtmlReport(report), {
+                overwrite: true,
+                protectedInputPaths: protectedInputs,
+              });
+            }
+            if (process.env.INPUT_PR_COMMENT === 'true') {
+              const prNum = extractPullRequestNumber(process.env.GITHUB_EVENT_PATH || '');
+              const repo = process.env.GITHUB_REPOSITORY || '';
+              const token = process.env.INPUT_GITHUB_TOKEN || '';
+              if (prNum && repo && token) {
+                try {
+                  await upsertPullRequestComment({
+                    repository: repo,
+                    prNumber: prNum,
+                    token,
+                    body: mdBody,
+                    apiBaseUrl: process.env.GITHUB_API_URL || 'https://api.github.com',
+                  });
+                } catch (err) {
+                  console.warn('Warning: could not post PR comment: ' + (err instanceof Error ? err.message : String(err)));
+                }
+              }
+            }
+          "
+          REPORT_ERR=$?
+          if [ "$REPORT_ERR" -ne 0 ] && [ "$EXIT_CODE" -eq 0 ]; then
+            EXIT_CODE=5
+          fi
+          [ -n "$CMP_MD_OUT" ] && rm -f "$CMP_MD_OUT"
+        else
+          if [ -n "$GITHUB_OUTPUT" ]; then
+            echo "gate-passed=false" >> "$GITHUB_OUTPUT"
+            echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+        rm -f "$JSON_OUT"
+        exit "$EXIT_CODE"
