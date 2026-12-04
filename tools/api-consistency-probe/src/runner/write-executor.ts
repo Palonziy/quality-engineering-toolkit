@@ -3,6 +3,7 @@ import { interpolateTemplateString, interpolateTemplateValue } from '../config/t
 import type {
   ConsistencyPolicyDocument,
   ExecutedWriteResult,
+  SetupStepConfig,
   WriteOperationConfig,
 } from '../domain/types.js';
 import { formatSafeSummary } from '../security/redaction.js';
@@ -102,6 +103,7 @@ export async function executeWriteTrigger(options: {
   limiter?: ConcurrencyLimiter;
   budget?: RequestBudget;
   abortSignal?: AbortSignal;
+  labelPrefix?: string;
 }): Promise<WriteExecutionOutput> {
   const {
     writeCfg,
@@ -113,6 +115,7 @@ export async function executeWriteTrigger(options: {
     limiter,
     budget,
     abortSignal,
+    labelPrefix = 'write',
   } = options;
 
   if (!writeCfg.enabled) {
@@ -168,7 +171,12 @@ export async function executeWriteTrigger(options: {
   const startNs = process.hrtime.bigint();
   let timeoutSig: AbortSignal | undefined;
   try {
-    assertUrlSafetyPreFlight(url.toString(), policy.safety, policy.target.environment, 'write.url');
+    assertUrlSafetyPreFlight(
+      url.toString(),
+      policy.safety,
+      policy.target.environment,
+      `${labelPrefix}.url`,
+    );
     const pinned = await verifyTargetAddressPreConnect(
       url.toString(),
       policy.safety,
@@ -182,7 +190,7 @@ export async function executeWriteTrigger(options: {
     timeoutSig = AbortSignal.timeout(writeCfg.timeoutMs);
     const signal = abortSignal ? AbortSignal.any([abortSignal, timeoutSig]) : timeoutSig;
 
-    // Invariant: writes execute strictly once — NEVER automatically retried
+    // Invariant: mutations execute strictly once — NEVER automatically retried
     const dispatch = () =>
       dispatchPinnedHttpRequest({
         url,
@@ -245,7 +253,7 @@ export async function executeWriteTrigger(options: {
             status: res.status,
             durationMs,
             extractedKeys,
-            errorMessage: `Write succeeded (${String(res.status)}) but failed to extract "${varName}" via "${selector}".`,
+            errorMessage: `${labelPrefix} succeeded (${String(res.status)}) but failed to extract "${varName}" via "${selector}".`,
           },
           writeEndNs: res.endNs,
           extractedVars: {},
@@ -291,7 +299,7 @@ export async function executeWriteTrigger(options: {
         durationMs,
         extractedKeys: [],
         errorMessage: isUserAbort
-          ? 'Write cancelled by abort signal.'
+          ? `${labelPrefix} cancelled by abort signal.`
           : formatSafeSummary((err as Error).message, redact, authMat.secretValues),
       },
       writeEndNs: endNs,
@@ -301,4 +309,68 @@ export async function executeWriteTrigger(options: {
       requestsSent: 1,
     };
   }
+}
+
+export async function executeSetupSteps(options: {
+  steps: SetupStepConfig[];
+  policy: ConsistencyPolicyDocument;
+  authMap: Map<string, ResolvedAuthMaterial>;
+  templateVars: Record<string, string>;
+  tlsOptions: TlsRequestOptions;
+  redact: boolean;
+  limiter?: ConcurrencyLimiter;
+  budget?: RequestBudget;
+  abortSignal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  extractedVars: Record<string, string>;
+  extractedTypedVars: Record<string, unknown>;
+  requestsSent: number;
+  failedOutcome?: ExecutedWriteResult;
+}> {
+  const { steps, policy, authMap, templateVars, tlsOptions, redact, limiter, budget, abortSignal } =
+    options;
+  const vars: Record<string, string> = { ...templateVars };
+  const typedVars: Record<string, unknown> = {};
+  let requestsSent = 0;
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!step) continue;
+    const stepName = step.name ?? `#${String(i + 1)}`;
+    const out = await executeWriteTrigger({
+      writeCfg: { ...step, enabled: true },
+      policy,
+      authMap,
+      templateVars: vars,
+      tlsOptions,
+      redact,
+      ...(limiter ? { limiter } : {}),
+      ...(budget ? { budget } : {}),
+      ...(abortSignal ? { abortSignal } : {}),
+      labelPrefix: `setup.${stepName}`,
+    });
+    requestsSent += out.requestsSent;
+    if (out.writeResult.outcome !== 'success') {
+      return {
+        ok: false,
+        extractedVars: {},
+        extractedTypedVars: {},
+        requestsSent,
+        failedOutcome: {
+          ...out.writeResult,
+          errorMessage: `Setup step "${stepName}" failed: ${out.writeResult.errorMessage ?? out.writeResult.outcome}`,
+        },
+      };
+    }
+    Object.assign(vars, out.extractedVars);
+    Object.assign(typedVars, out.extractedTypedVars);
+  }
+
+  return {
+    ok: true,
+    extractedVars: vars,
+    extractedTypedVars: typedVars,
+    requestsSent,
+  };
 }

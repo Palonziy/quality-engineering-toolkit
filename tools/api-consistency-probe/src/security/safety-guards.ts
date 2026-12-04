@@ -193,6 +193,7 @@ export function assertUrlSafetyPreFlight(
 
 export function estimateWorstCaseRequests(policy: ConsistencyPolicyDocument): number {
   const { scenario } = policy;
+  const setupReqs = scenario.setup?.length ?? 0;
   const writeReqs = scenario.write?.enabled ? 1 : 0;
   const cleanupReqs = scenario.cleanup?.enabled ? 1 : 0;
   const redirectMultiplier = policy.safety.followRedirects === 'never' ? 1 : 4;
@@ -202,7 +203,7 @@ export function estimateWorstCaseRequests(policy: ConsistencyPolicyDocument): nu
     const maxPolls = Math.ceil(probe.consistency.overallTimeoutMs / minInterval) + 1;
     perSampleProbeReqs += (maxPolls + probe.consistency.stabilityWindowChecks) * redirectMultiplier;
   }
-  return scenario.samples * (writeReqs + perSampleProbeReqs + cleanupReqs);
+  return scenario.samples * (setupReqs + writeReqs + perSampleProbeReqs + cleanupReqs);
 }
 
 export function assertPolicySafetyPreFlight(
@@ -227,6 +228,13 @@ export function assertPolicySafetyPreFlight(
         `auth.${authName}.url`,
       );
     }
+  }
+
+  const setupMutating = (policy.scenario.setup ?? []).find((s) => WRITE_METHODS.has(s.method));
+  if (setupMutating && !options.allowWrites) {
+    throw new CliUsageError(
+      `Safety refusal: scenario.setup step uses mutating method ${setupMutating.method}; pass "--allow-writes" on the CLI to authorize setup mutations.`,
+    );
   }
 
   const writeCfg = policy.scenario.write;

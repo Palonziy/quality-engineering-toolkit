@@ -236,11 +236,21 @@ async function executeSafeHttpOnce(options: {
   }
 }
 
+export interface ProbeCacheStats {
+  cacheHitCount: number;
+  cacheMissCount: number;
+  conditional304Count: number;
+  maxObservedAgeSec: number | null;
+  etags: string[];
+  headerSignals: Record<string, number>;
+}
+
 export interface ProbeExecutionOutput {
   result: ExecutedProbeResult;
   extractedVars: Record<string, string>;
   extractedTypedVars: Record<string, unknown>;
   requestsSent: number;
+  cacheStats?: ProbeCacheStats;
 }
 
 export async function executeReadProbeWithDeadline(options: {
@@ -344,6 +354,52 @@ export async function executeReadProbeWithDeadline(options: {
   let lastStatus: number | null = null;
   let lastStaleSummary: string | null = null;
   let currentIntervalMs = probe.consistency.pollIntervalMs;
+  let activeIfNoneMatch: string | null =
+    probe.consistency.useConditionalEtag && writeEtag ? writeEtag : null;
+  const cacheStats: ProbeCacheStats = {
+    cacheHitCount: 0,
+    cacheMissCount: 0,
+    conditional304Count: 0,
+    maxObservedAgeSec: null,
+    etags: [],
+    headerSignals: {},
+  };
+
+  const recordHeaderTelemetry = (resStatus: number, resHeaders: Record<string, string>) => {
+    if (resStatus === 304) cacheStats.conditional304Count += 1;
+    const etag = resHeaders['etag'];
+    if (etag && !cacheStats.etags.includes(etag)) {
+      cacheStats.etags.push(etag);
+    }
+    const ageRaw = resHeaders['age'];
+    if (ageRaw !== undefined) {
+      const ageNum = Number(ageRaw.trim());
+      if (Number.isFinite(ageNum) && ageNum >= 0) {
+        cacheStats.maxObservedAgeSec =
+          cacheStats.maxObservedAgeSec === null
+            ? ageNum
+            : Math.max(cacheStats.maxObservedAgeSec, ageNum);
+      }
+    }
+    for (const hName of ['x-cache', 'cf-cache-status', 'x-cache-status']) {
+      const hv = resHeaders[hName];
+      if (!hv) continue;
+      const upper = hv.trim().toUpperCase();
+      const key = `${hName}:${upper}`;
+      cacheStats.headerSignals[key] = (cacheStats.headerSignals[key] ?? 0) + 1;
+      if (upper.includes('HIT')) cacheStats.cacheHitCount += 1;
+      else if (upper.includes('MISS') || upper.includes('BYPASS') || upper.includes('DYNAMIC')) {
+        cacheStats.cacheMissCount += 1;
+      }
+    }
+  };
+
+  const hasObservedCacheTelemetry = (): boolean =>
+    cacheStats.cacheHitCount > 0 ||
+    cacheStats.cacheMissCount > 0 ||
+    cacheStats.conditional304Count > 0 ||
+    cacheStats.maxObservedAgeSec !== null ||
+    cacheStats.etags.length > 0;
 
   const recordMilestone = (m: ProbeObservationSummary) => {
     if (milestones.length < 10 || m.classification !== 'TRANSIENT_STALE_DATA') {
@@ -404,13 +460,16 @@ export async function executeReadProbeWithDeadline(options: {
     if (authMat.headers['authorization']) {
       reqHeaders['authorization'] = authMat.headers['authorization'];
     }
+    const pollHeaders = activeIfNoneMatch
+      ? { ...reqHeaders, 'if-none-match': activeIfNoneMatch }
+      : reqHeaders;
 
     attempts += 1;
     const reqBudgetMs = Math.min(probe.consistency.requestTimeoutMs, remainingMs);
     const httpOutcome = await executeSafeHttpOnce({
       initialUrl: targetUrl,
       method: probe.method,
-      initialHeaders: reqHeaders,
+      initialHeaders: pollHeaders,
       ...(bodyStr !== undefined ? { initialBody: bodyStr } : {}),
       timeoutMs: reqBudgetMs,
       policy,
@@ -506,6 +565,10 @@ export async function executeReadProbeWithDeadline(options: {
     } else {
       const res = httpOutcome.response;
       lastStatus = res.status;
+      recordHeaderTelemetry(res.status, res.headers);
+      if (probe.consistency.useConditionalEtag && res.status !== 304 && res.headers['etag']) {
+        activeIfNoneMatch = res.headers['etag'];
+      }
       const obsElapsedMs = Math.max(0, nsToMs(res.endNs - writeEndNs));
       const classified = classifyProbeResponse({
         probe,
@@ -733,6 +796,7 @@ export async function executeReadProbeWithDeadline(options: {
 
           const stabRes = stabOutcome.response;
           lastStatus = stabRes.status;
+          recordHeaderTelemetry(stabRes.status, stabRes.headers);
           const stabClass = classifyProbeResponse({
             probe,
             status: stabRes.status,
@@ -802,6 +866,7 @@ export async function executeReadProbeWithDeadline(options: {
           extractedVars,
           extractedTypedVars,
           requestsSent: totalRequestsSent,
+          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
         };
       }
 
@@ -836,6 +901,7 @@ export async function executeReadProbeWithDeadline(options: {
           extractedVars: {},
           extractedTypedVars: {},
           requestsSent: totalRequestsSent,
+          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
         };
       }
       const maxCap = probe.consistency.maxPollIntervalMs ?? 60_000;
@@ -874,6 +940,7 @@ export async function executeReadProbeWithDeadline(options: {
           extractedVars: {},
           extractedTypedVars: {},
           requestsSent: totalRequestsSent,
+          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
         };
       }
       await interruptibleSleep(waitMs, abortSignal);

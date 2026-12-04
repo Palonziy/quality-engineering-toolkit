@@ -8,6 +8,7 @@ import type {
   ConsistencyPolicyDocument,
   ProbeAssertionRule,
   ReadProbeConfig,
+  SetupStepConfig,
   WriteOperationConfig,
 } from '../domain/types.js';
 import {
@@ -184,6 +185,132 @@ function validateProbeDependencies(probes: ReadProbeConfig[]): void {
   }
 }
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function deepMergeConfig(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, val] of Object.entries(overlay)) {
+    if (val === undefined) continue;
+    const prev = out[key];
+    if (isPlainRecord(prev) && isPlainRecord(val)) {
+      out[key] = deepMergeConfig(prev, val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function resolveExtendsLayers(
+  rawObj: Record<string, unknown>,
+  baseDir: string,
+  env: Record<string, string | undefined>,
+  protectedPaths: string[],
+  visited: Set<string>,
+  depth = 0,
+): Record<string, unknown> {
+  if (depth > 5) {
+    throw new CliUsageError('Exceeded maximum "extends" inheritance depth (5).');
+  }
+  const rawExtends = rawObj['extends'];
+  if (rawExtends === undefined) {
+    return rawObj;
+  }
+  const extList =
+    typeof rawExtends === 'string'
+      ? [rawExtends]
+      : Array.isArray(rawExtends)
+        ? rawExtends.filter((x): x is string => typeof x === 'string')
+        : null;
+  if (!extList || extList.length === 0) {
+    throw new InputFileError('"extends" must be a non-empty path string or array of path strings.');
+  }
+
+  let merged: Record<string, unknown> = {};
+  for (const extPath of extList) {
+    const resolvedEnvPath = extPath.replace(
+      /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
+      (_m, k: string) => env[k] ?? '',
+    );
+    let containedExt: string;
+    try {
+      containedExt = resolveContainedFilePath(resolvedEnvPath, baseDir, 'extends');
+    } catch (err) {
+      if (err instanceof InputFileError && err.message.startsWith('Disallowed ')) {
+        throw new CliUsageError(err.message);
+      }
+      throw err;
+    }
+    if (visited.has(containedExt)) {
+      throw new CliUsageError(`Cyclic "extends" reference detected: "${extPath}".`);
+    }
+    visited.add(containedExt);
+    protectedPaths.push(containedExt);
+
+    const loadedExt = readBoundedTextFile(
+      containedExt,
+      'Extended policy',
+      DEFAULT_CONFIG_MAX_BYTES,
+    );
+    let extParsed: unknown;
+    try {
+      extParsed = yaml.parse(loadedExt.content, { maxAliasCount: 250, uniqueKeys: true });
+    } catch (err) {
+      throw new InputFileError(
+        `Malformed YAML/JSON in extended policy "${extPath}": ${(err as Error).message}`,
+      );
+    }
+    if (!isPlainRecord(extParsed)) {
+      throw new InputFileError(`Invalid extended policy "${extPath}": expected YAML/JSON object.`);
+    }
+    const resolvedExtObj = resolveExtendsLayers(
+      extParsed,
+      path.dirname(containedExt),
+      env,
+      protectedPaths,
+      new Set(visited),
+      depth + 1,
+    );
+    merged = deepMergeConfig(merged, resolvedExtObj);
+  }
+
+  return deepMergeConfig(merged, rawObj);
+}
+
+function applyDefaultsToMergedLayer(merged: Record<string, unknown>): Record<string, unknown> {
+  const defaults = merged['defaults'];
+  if (!isPlainRecord(defaults)) return merged;
+
+  const out: Record<string, unknown> = { ...merged };
+  const defConsistency = defaults['consistency'];
+  if (isPlainRecord(defConsistency) && isPlainRecord(out['scenario'])) {
+    const scenario = { ...out['scenario'] };
+    if (Array.isArray(scenario['probes'])) {
+      scenario['probes'] = scenario['probes'].map((p: unknown): unknown => {
+        if (!isPlainRecord(p)) return p;
+        const probeConsistency = isPlainRecord(p['consistency']) ? p['consistency'] : {};
+        return {
+          ...p,
+          consistency: { ...defConsistency, ...probeConsistency },
+        };
+      });
+    }
+    out['scenario'] = scenario;
+  }
+
+  const defGate = defaults['qualityGate'];
+  if (isPlainRecord(defGate)) {
+    const existingGate = isPlainRecord(out['qualityGate']) ? out['qualityGate'] : {};
+    out['qualityGate'] = { ...defGate, ...existingGate };
+  }
+  return out;
+}
+
 export function parseConsistencyPolicyContent(
   rawText: string,
   sourceLabel: string,
@@ -202,11 +329,18 @@ export function parseConsistencyPolicyContent(
       `Malformed YAML/JSON in policy ${sourceLabel}: ${(err as Error).message}`,
     );
   }
-  if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) {
+  if (!isPlainRecord(rawData)) {
     throw new InputFileError(`Invalid policy ${sourceLabel}: expected a YAML/JSON object.`);
   }
 
-  const parsed = RawConsistencyPolicySchema.safeParse(rawData);
+  const baseDir = options.baseDir ?? process.cwd();
+  const protectedPaths = [...(options.protectedPaths ?? [])];
+  const visitedExtends = new Set<string>(protectedPaths);
+  const mergedLayer = applyDefaultsToMergedLayer(
+    resolveExtendsLayers(rawData, baseDir, env, protectedPaths, visitedExtends),
+  );
+
+  const parsed = RawConsistencyPolicySchema.safeParse(mergedLayer);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
     const loc = first && first.path.length > 0 ? first.path.join('.') : 'root';
@@ -219,10 +353,14 @@ export function parseConsistencyPolicyContent(
 
   const raw = parsed.data;
   const envCtx: EnvResolutionContext = { env, missingVars: new Set<string>() };
-  const protectedPaths = [...(options.protectedPaths ?? [])];
 
   // Collect all runtime-extracted + built-in sample variables so they aren't flagged as missing env vars
   const deferredVars = new Set<string>(BUILTIN_TEMPLATE_VARS);
+  for (const step of raw.scenario.setup ?? []) {
+    for (const k of Object.keys(step.extract ?? {})) {
+      deferredVars.add(k);
+    }
+  }
   for (const k of Object.keys(raw.scenario.write?.extract ?? {})) {
     deferredVars.add(k);
   }
@@ -265,6 +403,56 @@ export function parseConsistencyPolicyContent(
       cleanAuth[authName] = rawAuth;
     }
   }
+
+  // Validate optional setup steps (runs before scenario.write per sample)
+  const cleanSetup: SetupStepConfig[] = (raw.scenario.setup ?? []).map((rs, idx) => {
+    const stepLabel = rs.name ? `scenario.setup[${rs.name}]` : `scenario.setup[${String(idx)}]`;
+    if (rs.auth && !cleanAuth[rs.auth]) {
+      throw new CliUsageError(`${stepLabel} references unknown auth profile "${rs.auth}".`);
+    }
+    let stepBody = rs.body;
+    if (rs.bodyFile) {
+      let containedPath: string;
+      try {
+        containedPath = resolveContainedFilePath(rs.bodyFile, baseDir, `${stepLabel}.bodyFile`);
+      } catch (err) {
+        if (err instanceof InputFileError && err.message.startsWith('Disallowed ')) {
+          throw new CliUsageError(err.message);
+        }
+        throw err;
+      }
+      const loadedBody = readBoundedTextFile(
+        containedPath,
+        'Setup bodyFile',
+        DEFAULT_BODY_MAX_BYTES,
+      );
+      protectedPaths.push(loadedBody.resolvedPath);
+      try {
+        stepBody = JSON.parse(loadedBody.content);
+      } catch (err) {
+        throw new InputFileError(
+          `Invalid JSON in ${stepLabel}.bodyFile "${rs.bodyFile}": ${(err as Error).message}`,
+        );
+      }
+    }
+    const headers = resolveHeadersMap(rs.headers, stepLabel, envCtx, deferredVars);
+    const query = resolveQueryMap(rs.query, stepLabel, envCtx, deferredVars);
+    return {
+      ...(rs.name !== undefined ? { name: rs.name } : {}),
+      method: rs.method,
+      path: resolveEnvPlaceholders(rs.path, envCtx, deferredVars),
+      timeoutMs: rs.timeoutMs,
+      ...(rs.auth !== undefined ? { auth: rs.auth } : {}),
+      ...(headers !== undefined ? { headers } : {}),
+      ...(query !== undefined ? { query } : {}),
+      ...(stepBody !== undefined
+        ? { body: resolveAnyEnvPlaceholders(stepBody, envCtx, deferredVars) }
+        : {}),
+      ...(rs.bodyFile !== undefined ? { bodyFile: rs.bodyFile } : {}),
+      expectedStatus: rs.expectedStatus,
+      ...(rs.extract !== undefined ? { extract: rs.extract } : {}),
+    };
+  });
 
   // Validate write operation & optional bodyFile
   let cleanWrite: WriteOperationConfig | undefined;
@@ -356,6 +544,7 @@ export function parseConsistencyPolicyContent(
         stopOnRequestTimeout: rp.consistency.stopOnRequestTimeout,
         allowHtml: rp.consistency.allowHtml,
         honorRetryAfter: rp.consistency.honorRetryAfter,
+        useConditionalEtag: rp.consistency.useConditionalEtag,
         stabilityWindowChecks: rp.consistency.stabilityWindowChecks,
         stabilityCheckIntervalMs: rp.consistency.stabilityCheckIntervalMs,
       },
@@ -410,7 +599,6 @@ export function parseConsistencyPolicyContent(
 
   assertNotProductionEnvironment(raw.target.environment, resolvedBaseUrl);
 
-  const baseDir = options.baseDir ?? process.cwd();
   const resolveSafeTlsPath = (
     rawTlsPath: string | undefined,
     tlsField: string,
@@ -466,6 +654,7 @@ export function parseConsistencyPolicyContent(
       samples: raw.scenario.samples,
       sampleDelayMs: raw.scenario.sampleDelayMs,
       sampleConcurrency: raw.scenario.sampleConcurrency,
+      ...(cleanSetup.length > 0 ? { setup: cleanSetup } : {}),
       ...(cleanWrite !== undefined ? { write: cleanWrite } : {}),
       probes: cleanProbes,
       ...(cleanCleanup !== undefined ? { cleanup: cleanCleanup } : {}),

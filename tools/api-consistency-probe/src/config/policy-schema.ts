@@ -122,6 +122,30 @@ const WriteOperationSchema = z
     }
   });
 
+const SetupStepSchema = z
+  .object({
+    name: z.string().min(1).optional(),
+    method: HttpVerbSchema.default('POST'),
+    path: NonSecretStringSchema,
+    timeoutMs: z.number().int().min(100).max(60000).default(5000),
+    auth: z.string().min(1).optional(),
+    headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    body: z.unknown().optional(),
+    bodyFile: z.string().min(1).optional(),
+    expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200, 201, 202]),
+    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+  })
+  .strict()
+  .superRefine((s, ctx) => {
+    if (s.body !== undefined && s.bodyFile !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Specify either setup[].body or setup[].bodyFile, not both.',
+      });
+    }
+  });
+
 const CleanupOperationSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -222,6 +246,7 @@ const ProbeConsistencySchema = z
     stopOnRequestTimeout: z.boolean().default(false),
     allowHtml: z.boolean().default(false),
     honorRetryAfter: z.boolean().default(true),
+    useConditionalEtag: z.boolean().default(false),
     stabilityWindowChecks: z.number().int().min(0).max(20).default(0),
     stabilityCheckIntervalMs: z.number().int().min(10).max(10_000).default(100),
   })
@@ -283,6 +308,7 @@ const ScenarioSchema = z
     samples: z.number().int().min(1).max(500).default(1),
     sampleDelayMs: z.number().int().min(0).max(60_000).default(0),
     sampleConcurrency: z.number().int().min(1).max(8).default(1),
+    setup: z.array(SetupStepSchema).max(20).optional(),
     write: WriteOperationSchema.optional(),
     probes: z.array(ReadProbeSchema).min(1),
     cleanup: CleanupOperationSchema.optional(),
@@ -305,9 +331,37 @@ const QualityGateSchema = z
     failOnTerminalErrors: true,
   });
 
+const DefaultsSchema = z
+  .object({
+    consistency: z
+      .object({
+        maxStalenessMs: z.number().int().min(1).max(300_000).optional(),
+        pollIntervalMs: z.number().int().min(5).max(60_000).optional(),
+        backoffFactor: z.number().min(1).max(3).optional(),
+        maxPollIntervalMs: z.number().int().min(10).max(60_000).optional(),
+        requestTimeoutMs: z.number().int().min(50).max(60_000).optional(),
+        overallTimeoutMs: z.number().int().min(10).max(600_000).optional(),
+        initialDelayMs: z.number().int().min(0).max(60_000).optional(),
+        transientStatuses: z.array(z.number().int().min(100).max(599)).optional(),
+        stopOn5xx: z.boolean().optional(),
+        stopOnRequestTimeout: z.boolean().optional(),
+        allowHtml: z.boolean().optional(),
+        honorRetryAfter: z.boolean().optional(),
+        useConditionalEtag: z.boolean().optional(),
+        stabilityWindowChecks: z.number().int().min(0).max(20).optional(),
+        stabilityCheckIntervalMs: z.number().int().min(10).max(10_000).optional(),
+      })
+      .strict()
+      .optional(),
+    qualityGate: QualityGateSchema.unwrap().partial().optional(),
+  })
+  .strict();
+
 export const RawConsistencyPolicySchema = z
   .object({
     version: z.literal(1),
+    extends: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
+    defaults: DefaultsSchema.optional(),
     target: z
       .object({
         baseUrl: NonSecretStringSchema,

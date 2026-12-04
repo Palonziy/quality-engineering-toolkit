@@ -1,4 +1,8 @@
-import type { ComparisonReport, ConsistencyReport } from '../domain/types.js';
+import type {
+  ComparisonReport,
+  ConsistencyReport,
+  SuiteConsistencyReport,
+} from '../domain/types.js';
 import { escapeMdText, formatInlineCode, formatMs, formatTableCodeCell } from './format-helpers.js';
 
 export function renderConsistencyMarkdownReport(report: ConsistencyReport): string {
@@ -26,6 +30,24 @@ export function renderConsistencyMarkdownReport(report: ConsistencyReport): stri
     );
   }
   lines.push('');
+
+  const cachedProbes = Object.values(report.probes).filter((p) => p.cacheTelemetry !== undefined);
+  if (cachedProbes.length > 0) {
+    lines.push('## Cache & Conditional HTTP Telemetry');
+    lines.push('');
+    lines.push(
+      '| Probe | Cache Hits | Cache Misses | 304 Not Modified | Max Age (s) | Distinct ETags |',
+    );
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: |');
+    for (const p of cachedProbes) {
+      const ct = p.cacheTelemetry;
+      if (!ct) continue;
+      lines.push(
+        `| ${formatTableCodeCell(p.probeName)} | ${String(ct.cacheHitCount)} | ${String(ct.cacheMissCount)} | ${String(ct.conditional304Count)} | ${ct.maxObservedAgeSec !== null ? String(ct.maxObservedAgeSec) : 'n/a'} | ${String(ct.distinctEtagsCount)} |`,
+      );
+    }
+    lines.push('');
+  }
 
   if (report.warnings.length > 0) {
     lines.push('## Warnings');
@@ -113,5 +135,30 @@ export function renderComparisonMarkdownReport(report: ComparisonReport): string
     lines.push('');
   }
 
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderSuiteMarkdownReport(suite: SuiteConsistencyReport): string {
+  const lines: string[] = [];
+  lines.push('# API Consistency Suite Report');
+  lines.push('');
+  lines.push(
+    `**Scenarios:** ${String(suite.summary.passedScenarios)}/${String(suite.summary.totalScenarios)} passed | **Total Samples:** ${String(suite.summary.totalSamplesExecuted)} | **Total Requests:** ${String(suite.summary.totalHttpRequests)} | **Duration:** ${String(suite.summary.totalDurationMs)}ms`,
+  );
+  lines.push('');
+  lines.push('| Scenario | Status | Samples | Requests | Duration | Failed Gate Rules |');
+  lines.push('| --- | --- | ---: | ---: | ---: | --- |');
+  for (const entry of suite.scenarios) {
+    const failedRules = entry.report.qualityGate.checks
+      .filter((c) => !c.passed)
+      .map((c) => c.rule)
+      .join(', ');
+    lines.push(
+      `| ${formatTableCodeCell(entry.scenarioId)} | ${entry.passed ? 'PASS' : 'FAIL'} | ${String(entry.report.scenario.executedSamples)} | ${String(entry.totalHttpRequests)} | ${String(entry.durationMs)} ms | ${failedRules ? escapeMdText(failedRules) : 'none'} |`,
+    );
+  }
+  lines.push('');
+  lines.push(`Overall Suite Gate: **${suite.qualityGate.passed ? 'PASSED' : 'FAILED'}**`);
+  lines.push('');
   return `${lines.join('\n')}\n`;
 }

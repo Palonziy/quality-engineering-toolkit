@@ -1,4 +1,8 @@
-import type { ComparisonReport, ConsistencyReport } from '../domain/types.js';
+import type {
+  ComparisonReport,
+  ConsistencyReport,
+  SuiteConsistencyReport,
+} from '../domain/types.js';
 import { sanitizeDisplayText } from '../security/redaction.js';
 import { DEFAULT_MAX_DISPLAY, formatMs, sliceForDisplay } from './format-helpers.js';
 
@@ -73,6 +77,14 @@ export function renderConsistencyTerminalReport(
     lines.push(
       `    Latency: min=${formatMs(probe.latencyMs.min)} P50=${formatMs(probe.latencyMs.p50)} P90=${formatMs(probe.latencyMs.p90)} P95=${formatMs(probe.latencyMs.p95)} max=${formatMs(probe.latencyMs.max)} | Mean attempts=${probe.attempts.mean !== null ? probe.attempts.mean.toFixed(1) : 'n/a'}`,
     );
+    if (probe.cacheTelemetry) {
+      const ct = probe.cacheTelemetry;
+      const ageInfo =
+        ct.maxObservedAgeSec !== null ? ` maxAge=${String(ct.maxObservedAgeSec)}s` : '';
+      lines.push(
+        `    Cache: hits=${String(ct.cacheHitCount)} misses=${String(ct.cacheMissCount)} 304=${String(ct.conditional304Count)} etags=${String(ct.distinctEtagsCount)}${ageInfo}`,
+      );
+    }
   }
 
   // Highlight non-converging / failing sample traces
@@ -195,6 +207,54 @@ export function renderComparisonTerminalReport(
       ),
     );
     for (const c of report.qualityGate.checks) {
+      lines.push(
+        `  ${c.passed ? palette.green('PASS') : palette.red('FAIL')} [${sanitizeDisplayText(c.rule)}]: ${sanitizeDisplayText(c.message)}`,
+      );
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderSuiteTerminalReport(
+  suite: SuiteConsistencyReport,
+  options: TerminalRenderOptions = {},
+): string {
+  const palette = makePalette(options.useColor ?? false);
+  const lines: string[] = [];
+
+  if (!options.quiet) {
+    lines.push(palette.bold(`API Consistency Suite (${sanitizeDisplayText(suite.tool.version)})`));
+    lines.push(
+      palette.dim(
+        `Scenarios: ${String(suite.summary.passedScenarios)}/${String(suite.summary.totalScenarios)} passed | Samples: ${String(suite.summary.totalSamplesExecuted)} | HTTP requests: ${String(suite.summary.totalHttpRequests)} | Duration: ${String(suite.summary.totalDurationMs)}ms`,
+      ),
+    );
+    lines.push('');
+  }
+
+  for (const entry of suite.scenarios) {
+    const badge = entry.passed ? palette.green('PASS') : palette.red('FAIL');
+    lines.push(
+      `  [${badge}] ${sanitizeDisplayText(entry.scenarioId)} (${String(entry.report.scenario.executedSamples)} samples, ${String(entry.totalHttpRequests)} reqs, ${String(entry.durationMs)}ms)`,
+    );
+    for (const p of Object.values(entry.report.probes)) {
+      lines.push(
+        `    - ${sanitizeDisplayText(p.probeName)}: converged=${String(p.counts.converged)}/${String(p.counts.executed)} P50=${formatMs(p.latencyMs.p50)} P95=${formatMs(p.latencyMs.p95)} timeouts=${String(p.counts.timedOut)}`,
+      );
+    }
+  }
+
+  if (suite.qualityGate.configured) {
+    lines.push('');
+    lines.push(
+      palette.bold(
+        suite.qualityGate.passed
+          ? palette.green('SUITE GATE PASSED')
+          : palette.red('SUITE GATE FAILED'),
+      ),
+    );
+    for (const c of suite.qualityGate.checks) {
       lines.push(
         `  ${c.passed ? palette.green('PASS') : palette.red('FAIL')} [${sanitizeDisplayText(c.rule)}]: ${sanitizeDisplayText(c.message)}`,
       );

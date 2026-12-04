@@ -22,7 +22,10 @@ Distributed applications routinely decouple writes from read projections using d
 - **Independent Multi-Surface Probing:** Triggers one controlled write and simultaneously monitors `detail`, `list`, `search`, `read-model`, and `async job` (`dependsOn`) read surfaces without blurring latencies into one misleading average.
 - **Two-Tier Deadline Semantics:** Separates **`maxStalenessMs`** (your freshness SLO) from **`overallTimeoutMs`** (measurement cutoff), capturing exact convergence times even when an endpoint breaches its SLO.
 - **Monotonic Clock & Budget Capping:** Measures latency strictly using `process.hrtime.bigint()` (immune to NTP wall-clock jumps) and caps every HTTP request signal via `AbortSignal.any` so requests never overrun remaining deadline budget.
-- **Explicit Response Classification:** Distinguishes configured transient states (`transientStatuses: [404]` for async creation or stale `200`) from terminal failures (`401`, `403`, `5xx`, `429`, `soft-200 HTML`, or `terminalConditions`).
+- **Explicit Response Classification:** Distinguishes configured transient states (`transientStatuses: [404]` for async creation, stale `200`, or conditional `304 Not Modified` with `useConditionalEtag: true`) from terminal failures (`401`, `403`, `5xx`, `429`, `soft-200 HTML`, or `terminalConditions`).
+- **Cache & Conditional Telemetry:** Tracks `X-Cache`, `CF-Cache-Status`, `Age`, `304 Not Modified`, and distinct `ETag` transitions so teams see when CDN/replica caching caused staleness.
+- **Pre-Seed `setup`, `extends`/`defaults`, GraphQL (`readOnly`), & Multi-Scenario Suites:** Chains pre-test setup requests (`setup` -> `write` -> `probes` -> `cleanup`), inherits shared base configs via `extends` + `defaults`, supports `POST` read-only queries (`body` + `readOnly: true`), and aggregates globbed suites via `consistency-probe suite`.
+- **Zero-Boilerplate Onboarding:** Run 1-line ad-hoc checks with `consistency-probe quick` without writing YAML, or auto-generate configs from OpenAPI 3.x specs via `consistency-probe init --from-openapi`.
 - **Monotonicity & Stability Regression Detection:** Tracks `integer`, `isoTimestamp`, and `semver` ordering plus optional `stabilityWindowChecks` to catch `v2 -> v1` or delete-resurrection flip-flops.
 - **Statistically Disciplined Metrics & Release Comparison:** Computes NIST R-7 quantiles (`P50`, `P90`, `P95`, `P99` gated on sufficient converged samples `n >= 10/20/100`), never contaminates latency stats with timeout caps, and diffs `baseline.json` vs `current.json` via `consistency-probe compare`.
 - **Safe-by-Default Execution:** Writes disabled by default (`scenario.write.enabled: true` + `--allow-writes`), zero automatic write retries, `safety.allowedHosts`, no-production checks, IPv4/IPv6 SSRF blocking + DNS IP pinning, TLS custom CA/mTLS, and secret redaction.
@@ -116,9 +119,21 @@ qualityGate:
 ## CLI Commands
 
 ```bash
+# Zero-YAML 1-line consistency probe
+consistency-probe quick POST https://staging-api.example/orders \
+  --body '{"status":"CREATED"}' \
+  --extract orderId=$.id \
+  --read detail=/orders/${orderId}@expect:$.status=CREATED@slo:500@timeout:2000 \
+  --samples 20 --allow-writes
+
+# Generate starter YAML (from scratch or OpenAPI 3.x spec)
 consistency-probe init --output consistency.yaml
+consistency-probe init --from-openapi openapi.yaml --output consistency.yaml
+
+# Validate, run single scenario, execute multi-file suite, and compare releases
 consistency-probe validate consistency.yaml
 consistency-probe run consistency.yaml --allow-writes --format html --output report.html
+consistency-probe suite "scenarios/*.yaml" --allow-writes --format markdown --output suite.md
 consistency-probe compare baseline.json current.json --max-p95-delta-ms 250 --format markdown
 ```
 

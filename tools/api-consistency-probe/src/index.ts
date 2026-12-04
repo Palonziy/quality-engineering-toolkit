@@ -15,6 +15,8 @@ export {
   requireEnvVarValue,
   resolveEnvPlaceholders,
 } from './config/env-resolver.js';
+export { generatePolicyYamlFromOpenApi } from './config/openapi-generator.js';
+export type { OpenApiGenerationOptions } from './config/openapi-generator.js';
 export {
   loadConsistencyPolicyFile,
   parseConsistencyPolicyContent,
@@ -31,6 +33,7 @@ export { REPORT_SCHEMA_VERSION, TOOL_NAME, TOOL_VERSION } from './domain/types.j
 export type {
   AllowedEnvironment,
   AuthConfig,
+  CacheDiagnosticsSummary,
   CleanupOperationConfig,
   ComparisonReport,
   ConsistencyPolicyDocument,
@@ -54,6 +57,9 @@ export type {
   RedirectPolicy,
   SafetyConfig,
   ScenarioConfig,
+  SetupStepConfig,
+  SuiteConsistencyReport,
+  SuiteScenarioReportEntry,
   TargetConfig,
   TlsConfig,
   WriteOperationConfig,
@@ -73,18 +79,21 @@ export {
   STICKY_COMMENT_MARKER,
   upsertPullRequestComment,
 } from './reporters/github-reporter.js';
-export { renderConsistencyHtmlReport } from './reporters/html-reporter.js';
+export { renderConsistencyHtmlReport, renderSuiteHtmlReport } from './reporters/html-reporter.js';
 export {
   renderComparisonJsonReport,
   renderConsistencyJsonReport,
+  renderSuiteJsonReport,
 } from './reporters/json-reporter.js';
 export {
   renderComparisonMarkdownReport,
   renderConsistencyMarkdownReport,
+  renderSuiteMarkdownReport,
 } from './reporters/markdown-reporter.js';
 export {
   renderComparisonTerminalReport,
   renderConsistencyTerminalReport,
+  renderSuiteTerminalReport,
 } from './reporters/terminal-reporter.js';
 export {
   evaluateProbeAssertionRules,
@@ -96,7 +105,12 @@ export { dispatchPinnedHttpRequest, loadTlsRequestOptions } from './runner/http-
 export { checkMonotonicityRules, createMonotonicityState } from './runner/monotonicity.js';
 export { executeReadProbeWithDeadline } from './runner/probe-poller.js';
 export { executeConsistencySuite } from './runner/sample-executor.js';
-export { buildUrlWithParams, executeWriteTrigger } from './runner/write-executor.js';
+export { resolveSuiteConfigPaths, runConsistencySuiteFiles } from './runner/suite-runner.js';
+export {
+  buildUrlWithParams,
+  executeSetupSteps,
+  executeWriteTrigger,
+} from './runner/write-executor.js';
 export {
   formatSafeSummary,
   looksLikeLiteralSecret,

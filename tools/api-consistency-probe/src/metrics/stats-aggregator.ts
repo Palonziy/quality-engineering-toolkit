@@ -2,6 +2,7 @@ import {
   REPORT_SCHEMA_VERSION,
   TOOL_NAME,
   TOOL_VERSION,
+  type CacheDiagnosticsSummary,
   type ConsistencyPolicyDocument,
   type ConsistencyReport,
   type ExecutedSampleResult,
@@ -152,6 +153,7 @@ export function buildConsistencyReport(context: {
   writesEnabled: boolean;
   forcePercentiles?: boolean;
   redact?: boolean;
+  cacheTelemetryByProbe?: Record<string, CacheDiagnosticsSummary>;
 }): ConsistencyReport {
   const { policy, samples } = context;
   const warnings: string[] = [];
@@ -263,6 +265,9 @@ export function buildConsistencyReport(context: {
         max: attemptCounts.length > 0 ? Math.max(...attemptCounts) : null,
         total: totalAttempts,
       },
+      ...(context.cacheTelemetryByProbe?.[probeCfg.name]
+        ? { cacheTelemetry: context.cacheTelemetryByProbe[probeCfg.name] }
+        : {}),
     };
   }
 

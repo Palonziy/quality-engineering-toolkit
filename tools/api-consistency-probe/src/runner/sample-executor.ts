@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ResolvedAuthMaterial } from '../auth/auth-provider.js';
 import { createSampleTemplateContext, interpolateTemplateString } from '../config/template-vars.js';
 import type {
+  CacheDiagnosticsSummary,
   ConsistencyPolicyDocument,
   ExecutedProbeResult,
   ExecutedSampleResult,
@@ -16,9 +17,10 @@ import {
   loadTlsRequestOptions,
   type TlsRequestOptions,
 } from './http-client.js';
-import { executeReadProbeWithDeadline } from './probe-poller.js';
+import { executeReadProbeWithDeadline, type ProbeCacheStats } from './probe-poller.js';
 import {
   buildUrlWithParams,
+  executeSetupSteps,
   executeWriteTrigger,
   type ConcurrencyLimiter,
   type RequestBudget,
@@ -61,6 +63,7 @@ export interface SuiteExecutionResult {
   samples: ExecutedSampleResult[];
   totalHttpRequests: number;
   durationMs: number;
+  cacheTelemetryByProbe: Record<string, CacheDiagnosticsSummary>;
 }
 
 function buildProbeBatches(probes: ReadProbeConfig[]): ReadProbeConfig[][] {
@@ -175,7 +178,11 @@ async function executeSingleSample(options: {
   limiter: ConcurrencyLimiter;
   budget: RequestBudget;
   abortSignal?: AbortSignal;
-}): Promise<{ sample: ExecutedSampleResult; requestsSent: number }> {
+}): Promise<{
+  sample: ExecutedSampleResult;
+  requestsSent: number;
+  cacheStatsByProbe: Record<string, ProbeCacheStats>;
+}> {
   const {
     sampleIndex,
     policy,
@@ -192,13 +199,52 @@ async function executeSingleSample(options: {
   const startedAtIso = new Date().toISOString();
   let requestsSent = 0;
 
+  let setupVars: Record<string, string> = {};
+  let setupTypedVars: Record<string, unknown> = {};
+  let setupFailedOutcome: ExecutedSampleResult['write'] | undefined;
+
+  if (policy.scenario.setup && policy.scenario.setup.length > 0) {
+    const setupRes = await executeSetupSteps({
+      steps: policy.scenario.setup,
+      policy,
+      authMap,
+      templateVars,
+      tlsOptions,
+      redact,
+      limiter,
+      budget,
+      ...(abortSignal ? { abortSignal } : {}),
+    });
+    requestsSent += setupRes.requestsSent;
+    if (!setupRes.ok) {
+      setupFailedOutcome = setupRes.failedOutcome;
+    } else {
+      setupVars = setupRes.extractedVars;
+      setupTypedVars = setupRes.extractedTypedVars;
+    }
+  }
+
+  const combinedInputVars: Record<string, string> = {
+    ...templateVars,
+    ...setupVars,
+  };
+
   let writeOutcome: Awaited<ReturnType<typeof executeWriteTrigger>>;
-  if (policy.scenario.write) {
+  if (setupFailedOutcome) {
+    writeOutcome = {
+      writeResult: setupFailedOutcome,
+      writeEndNs: process.hrtime.bigint(),
+      extractedVars: {},
+      extractedTypedVars: {},
+      writeEtag: null,
+      requestsSent: 0,
+    };
+  } else if (policy.scenario.write) {
     writeOutcome = await executeWriteTrigger({
       writeCfg: policy.scenario.write,
       policy,
       authMap,
-      templateVars,
+      templateVars: combinedInputVars,
       tlsOptions,
       redact,
       limiter,
@@ -225,14 +271,16 @@ async function executeSingleSample(options: {
   }
 
   const runtimeVars: Record<string, string> = {
-    ...templateVars,
+    ...combinedInputVars,
     ...writeOutcome.extractedVars,
   };
   const runtimeTypedVars: Record<string, unknown> = {
+    ...setupTypedVars,
     ...writeOutcome.extractedTypedVars,
   };
 
   const probeResults: Record<string, ExecutedProbeResult> = {};
+  const cacheStatsByProbe: Record<string, ProbeCacheStats> = {};
   const writeOk =
     writeOutcome.writeResult.outcome === 'success' ||
     writeOutcome.writeResult.outcome === 'skipped_readonly';
@@ -311,6 +359,9 @@ async function executeSingleSample(options: {
           requestsSent += out.requestsSent;
           Object.assign(runtimeVars, out.extractedVars);
           Object.assign(runtimeTypedVars, out.extractedTypedVars);
+          if (out.cacheStats) {
+            cacheStatsByProbe[out.result.probeName] = out.cacheStats;
+          }
         }
       }
     }
@@ -354,7 +405,51 @@ async function executeSingleSample(options: {
       cleanupStatus,
     },
     requestsSent,
+    cacheStatsByProbe,
   };
+}
+
+function mergeProbeCacheStats(
+  acc: Map<
+    string,
+    {
+      cacheHitCount: number;
+      cacheMissCount: number;
+      conditional304Count: number;
+      maxObservedAgeSec: number | null;
+      etags: Set<string>;
+      headerSignals: Record<string, number>;
+    }
+  >,
+  sampleCache: Record<string, ProbeCacheStats>,
+): void {
+  for (const [probeName, stats] of Object.entries(sampleCache)) {
+    let bucket = acc.get(probeName);
+    if (!bucket) {
+      bucket = {
+        cacheHitCount: 0,
+        cacheMissCount: 0,
+        conditional304Count: 0,
+        maxObservedAgeSec: null,
+        etags: new Set<string>(),
+        headerSignals: {},
+      };
+      acc.set(probeName, bucket);
+    }
+    bucket.cacheHitCount += stats.cacheHitCount;
+    bucket.cacheMissCount += stats.cacheMissCount;
+    bucket.conditional304Count += stats.conditional304Count;
+    if (stats.maxObservedAgeSec !== null) {
+      bucket.maxObservedAgeSec =
+        bucket.maxObservedAgeSec === null
+          ? stats.maxObservedAgeSec
+          : Math.max(bucket.maxObservedAgeSec, stats.maxObservedAgeSec);
+    }
+    for (const et of stats.etags) bucket.etags.add(et);
+    for (const [hk, cnt] of Object.entries(stats.headerSignals)) {
+      bucket.headerSignals[hk] = (bucket.headerSignals[hk] ?? 0) + cnt;
+    }
+  }
 }
 
 export async function executeConsistencySuite(
@@ -376,6 +471,17 @@ export async function executeConsistencySuite(
   let totalHttpRequests = 0;
   let nextSampleIdx = 0;
   let nextDispatchTimeNs = suiteStartNs;
+  const cacheAcc = new Map<
+    string,
+    {
+      cacheHitCount: number;
+      cacheMissCount: number;
+      conditional304Count: number;
+      maxObservedAgeSec: number | null;
+      etags: Set<string>;
+      headerSignals: Record<string, number>;
+    }
+  >();
 
   const workerCount = Math.min(policy.scenario.sampleConcurrency, totalSamples);
 
@@ -424,15 +530,29 @@ export async function executeConsistencySuite(
       });
       samples[idx] = out.sample;
       totalHttpRequests += out.requestsSent;
+      mergeProbeCacheStats(cacheAcc, out.cacheStatsByProbe);
     }
   }
 
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   const durationMs = Number(process.hrtime.bigint() - suiteStartNs) / 1_000_000;
 
+  const cacheTelemetryByProbe: Record<string, CacheDiagnosticsSummary> = {};
+  for (const [probeName, b] of cacheAcc.entries()) {
+    cacheTelemetryByProbe[probeName] = {
+      cacheHitCount: b.cacheHitCount,
+      cacheMissCount: b.cacheMissCount,
+      conditional304Count: b.conditional304Count,
+      maxObservedAgeSec: b.maxObservedAgeSec,
+      distinctEtagsCount: b.etags.size,
+      headerSignals: b.headerSignals,
+    };
+  }
+
   return {
     samples: samples.filter((s): s is ExecutedSampleResult => s !== undefined),
     totalHttpRequests,
     durationMs,
+    cacheTelemetryByProbe,
   };
 }

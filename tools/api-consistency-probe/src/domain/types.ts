@@ -71,6 +71,20 @@ export interface WriteOperationConfig {
   extract?: Record<string, string>;
 }
 
+export interface SetupStepConfig {
+  name?: string;
+  method: HttpVerb;
+  path: string;
+  timeoutMs: number;
+  auth?: string;
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+  body?: unknown;
+  bodyFile?: string;
+  expectedStatus: number[];
+  extract?: Record<string, string>;
+}
+
 export interface CleanupOperationConfig {
   enabled: boolean;
   method: HttpVerb;
@@ -123,6 +137,7 @@ export interface ProbeConsistencyConfig {
   stopOnRequestTimeout: boolean;
   allowHtml: boolean;
   honorRetryAfter: boolean;
+  useConditionalEtag?: boolean;
   stabilityWindowChecks: number;
   stabilityCheckIntervalMs: number;
 }
@@ -150,6 +165,7 @@ export interface ScenarioConfig {
   samples: number;
   sampleDelayMs: number;
   sampleConcurrency: number;
+  setup?: SetupStepConfig[];
   write?: WriteOperationConfig;
   probes: ReadProbeConfig[];
   cleanup?: CleanupOperationConfig;
@@ -255,6 +271,15 @@ export interface LatencyDistribution {
   omittedPercentiles: Array<{ percentile: 'p90' | 'p95' | 'p99'; reason: string }>;
 }
 
+export interface CacheDiagnosticsSummary {
+  cacheHitCount: number;
+  cacheMissCount: number;
+  conditional304Count: number;
+  maxObservedAgeSec: number | null;
+  distinctEtagsCount: number;
+  headerSignals: Record<string, number>;
+}
+
 export interface ProbeMetricsSummary {
   probeName: string;
   consistencyConfig: {
@@ -288,6 +313,7 @@ export interface ProbeMetricsSummary {
     max: number | null;
     total: number;
   };
+  cacheTelemetry?: CacheDiagnosticsSummary;
 }
 
 export interface QualityGateCheck {
@@ -377,5 +403,33 @@ export interface ComparisonReport {
   };
   probeDeltas: ProbeComparisonDelta[];
   warnings: string[];
+  qualityGate: QualityGateResult;
+}
+
+export interface SuiteScenarioReportEntry {
+  configPath: string;
+  scenarioId: string;
+  passed: boolean;
+  durationMs: number;
+  totalHttpRequests: number;
+  report: ConsistencyReport;
+}
+
+export interface SuiteConsistencyReport {
+  schemaVersion: string;
+  generatedAtIso: string;
+  tool: {
+    name: typeof TOOL_NAME;
+    version: string;
+  };
+  summary: {
+    totalScenarios: number;
+    passedScenarios: number;
+    failedScenarios: number;
+    totalSamplesExecuted: number;
+    totalHttpRequests: number;
+    totalDurationMs: number;
+  };
+  scenarios: SuiteScenarioReportEntry[];
   qualityGate: QualityGateResult;
 }

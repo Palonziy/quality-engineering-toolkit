@@ -123,6 +123,19 @@ export function classifyProbeResponse(input: ClassificationInput): Classificatio
     };
   }
 
+  // Conditional GET (If-None-Match -> 304 Not Modified) means upstream/CDN still returns cached stale representation
+  if (!expectedSet.has(status) && status === 304 && probe.consistency.useConditionalEtag) {
+    return {
+      classification: 'TRANSIENT_STATUS',
+      terminal: false,
+      converged: false,
+      detail: 'Received HTTP 304 Not Modified (cached ETag still unchanged).',
+      parsedJson,
+      hasValidJson,
+      staleSummary: `HTTP 304 Not Modified (ETag ${headers['etag'] ?? 'unchanged'})`,
+    };
+  }
+
   // Configured transient status codes (unless expected directly, e.g., 404 for expectAbsent)
   if (!expectedSet.has(status)) {
     if (transientSet.has(status)) {
