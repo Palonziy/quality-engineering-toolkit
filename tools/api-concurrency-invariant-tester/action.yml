@@ -1,0 +1,32 @@
+name: 'RaceGuard — API Concurrency Invariant Tester'
+description: 'Run declarative API concurrency invariant tests and enforce CI quality gates.'
+inputs:
+  config:
+    description: 'Path or glob pattern of raceguard policy YAML/JSON file(s)'
+    required: true
+  allow-writes:
+    description: 'Explicitly authorize state-mutating requests (true/false)'
+    required: false
+    default: 'false'
+  format:
+    description: 'Output format (terminal|json|markdown|html|github)'
+    required: false
+    default: 'github'
+  report-path:
+    description: 'Optional output report file path'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Run RaceGuard
+      shell: bash
+      run: |
+        ARGS=("run" "--config" "${{ inputs.config }}" "--format" "${{ inputs.format }}")
+        if [ "${{ inputs.allow-writes }}" = "true" ]; then
+          ARGS+=("--allow-writes")
+        fi
+        if [ -n "${{ inputs.report-path }}" ]; then
+          ARGS+=("--out" "${{ inputs.report-path }}")
+        fi
+        npx raceguard "${ARGS[@]}"

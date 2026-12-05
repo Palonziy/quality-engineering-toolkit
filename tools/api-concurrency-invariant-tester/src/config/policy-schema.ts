@@ -1,0 +1,453 @@
+import { z } from 'zod';
+import { looksLikeLiteralSecret } from '../security/redaction.js';
+import { AllowedEnvironmentValues } from '../security/safety-guards.js';
+
+const EnvVarNameSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[A-Za-z_][A-Za-z0-9_]*$/,
+    'Expected an environment variable name (e.g., API_TOKEN), never a literal credential.',
+  );
+
+const NonSecretStringSchema = z
+  .string()
+  .min(1)
+  .refine((val) => !looksLikeLiteralSecret(val), {
+    error:
+      'Detected a literal secret/JWT/token pattern in config. Supply credentials via environment variables under auth.',
+  });
+
+export const AllowedEnvironmentSchema = z.enum(AllowedEnvironmentValues);
+const HttpVerbSchema = z.enum(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const ReleaseModeSchema = z.enum(['barrier', 'http2-single-packet', 'http1-last-byte']);
+
+const AuthSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('none') }).strict(),
+  z.object({ type: z.literal('bearer'), tokenEnv: EnvVarNameSchema }).strict(),
+  z
+    .object({
+      type: z.literal('basic'),
+      usernameEnv: EnvVarNameSchema,
+      passwordEnv: EnvVarNameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('apiKey'),
+      keyEnv: EnvVarNameSchema,
+      in: z.enum(['header', 'query']),
+      name: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('customHeaders'),
+      headersEnv: z.record(z.string().min(1), EnvVarNameSchema),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('oauth2ClientCredentials'),
+      tokenUrl: NonSecretStringSchema,
+      clientIdEnv: EnvVarNameSchema,
+      clientSecretEnv: EnvVarNameSchema,
+      scope: z.string().min(1).optional(),
+      audience: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('login'),
+      url: NonSecretStringSchema,
+      method: HttpVerbSchema.optional(),
+      headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+      body: z.unknown().optional(),
+      tokenJsonPath: z.string().min(1).optional(),
+      headerName: z.string().min(1).optional(),
+      tokenPrefix: z.string().optional(),
+      captureCookies: z.boolean().optional(),
+    })
+    .strict(),
+]);
+
+const TlsConfigSchema = z
+  .object({
+    caFile: z.string().min(1).optional(),
+    certFile: z.string().min(1).optional(),
+    keyFile: z.string().min(1).optional(),
+    rejectUnauthorized: z.boolean().optional(),
+  })
+  .strict();
+
+const SafetyConfigSchema = z
+  .object({
+    allowedHosts: z.array(z.string().min(1)).min(1, 'safety.allowedHosts must not be empty.'),
+    allowPrivateNetworkHosts: z.boolean().default(false),
+    allowHttpInsecure: z.boolean().default(false),
+    followRedirects: z.enum(['never', 'same-origin-allowlisted']).default('never'),
+    maxWorkers: z.number().int().min(1).max(100).default(25),
+    maxTotalRequests: z.number().int().min(1).max(50000).default(2000),
+    maxResponseBytes: z
+      .number()
+      .int()
+      .min(1024)
+      .max(20 * 1024 * 1024)
+      .default(1048576),
+    tls: TlsConfigSchema.optional(),
+  })
+  .strict();
+
+export const AssertionRuleSchema = z
+  .object({
+    path: z.string().min(1).optional(),
+    header: z.string().min(1).optional(),
+    equals: z.unknown().optional(),
+    notEquals: z.unknown().optional(),
+    in: z.array(z.unknown()).min(1).optional(),
+    notIn: z.array(z.unknown()).min(1).optional(),
+    exists: z.boolean().optional(),
+    absent: z.boolean().optional(),
+    gt: z.number().optional(),
+    gte: z.number().optional(),
+    lt: z.number().optional(),
+    lte: z.number().optional(),
+    arrayLengthMin: z.number().int().min(0).optional(),
+    arrayLengthMax: z.number().int().min(0).optional(),
+    containsItem: z
+      .object({
+        path: z.string().min(1).optional(),
+        equals: z.unknown().optional(),
+        fields: z.record(z.string().min(1), z.unknown()).optional(),
+      })
+      .strict()
+      .optional(),
+    everyItem: z
+      .object({
+        path: z.string().min(1),
+        equals: z.unknown(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .superRefine((r, ctx) => {
+    if (r.path !== undefined && r.header !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Assertion rule cannot specify both "path" and "header".',
+      });
+    }
+    const hasOp =
+      r.equals !== undefined ||
+      r.notEquals !== undefined ||
+      r.in !== undefined ||
+      r.notIn !== undefined ||
+      r.exists !== undefined ||
+      r.absent !== undefined ||
+      r.gt !== undefined ||
+      r.gte !== undefined ||
+      r.lt !== undefined ||
+      r.lte !== undefined ||
+      r.arrayLengthMin !== undefined ||
+      r.arrayLengthMax !== undefined ||
+      r.containsItem !== undefined ||
+      r.everyItem !== undefined;
+    if (!hasOp) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Assertion rule must specify at least one condition.',
+      });
+    }
+  });
+
+export type RawAssertionRule = z.infer<typeof AssertionRuleSchema>;
+
+const HttpRequestSpecShape = {
+  method: HttpVerbSchema.default('GET'),
+  path: NonSecretStringSchema,
+  timeoutMs: z.number().int().min(50).max(60000).default(5000),
+  auth: z.string().min(1).optional(),
+  headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+  query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+  body: z.unknown().optional(),
+  bodyFile: z.string().min(1).optional(),
+};
+
+const SetupStepSchema = z
+  .object({
+    name: z.string().min(1).optional(),
+    ...HttpRequestSpecShape,
+    method: HttpVerbSchema.default('POST'),
+    expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200, 201, 202]),
+    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+  })
+  .strict()
+  .superRefine((s, ctx) => {
+    if (s.body !== undefined && s.bodyFile !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'Specify either body or bodyFile, not both.' });
+    }
+  });
+
+const StateCheckSchema = z
+  .object({
+    request: z
+      .object(HttpRequestSpecShape)
+      .strict()
+      .superRefine((r, ctx) => {
+        if (r.body !== undefined && r.bodyFile !== undefined) {
+          ctx.addIssue({ code: 'custom', message: 'Specify either body or bodyFile, not both.' });
+        }
+      }),
+    expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
+    settleDelayMs: z.number().int().min(0).max(30000).optional(),
+    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+    assertions: z.array(AssertionRuleSchema).default([]),
+  })
+  .strict();
+
+const ConcurrentOperationSchema = z
+  .object({
+    ...HttpRequestSpecShape,
+    method: HttpVerbSchema.default('POST'),
+    readOnly: z.boolean().optional(),
+    expectedSuccessStatuses: z
+      .array(z.number().int().min(100).max(599))
+      .min(1)
+      .default([200, 201, 202, 204]),
+    expectedConflictStatuses: z
+      .array(z.number().int().min(100).max(599))
+      .default([409, 412, 422, 423]),
+    idempotency: z
+      .object({
+        mode: z
+          .enum(['none', 'same-key', 'unique-per-operation', 'same-key-different-payload'])
+          .default('none'),
+        headerName: z.string().min(1).default('Idempotency-Key'),
+        bodyField: z.string().min(1).optional(),
+        mutateField: z.string().min(1).optional(),
+      })
+      .strict()
+      .optional(),
+    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+  })
+  .strict()
+  .superRefine((o, ctx) => {
+    if (o.body !== undefined && o.bodyFile !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'Specify either body or bodyFile, not both.' });
+    }
+  });
+
+const ReconcileSchema = z
+  .object({
+    request: z.object(HttpRequestSpecShape).strict(),
+    expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
+    effectCountPath: z.string().min(1).optional(),
+    expectSingleEffect: z.boolean().optional(),
+  })
+  .strict();
+
+const CleanupOperationSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    method: HttpVerbSchema.default('DELETE'),
+    path: NonSecretStringSchema,
+    timeoutMs: z.number().int().min(50).max(60000).default(5000),
+    auth: z.string().min(1).optional(),
+    headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    expectedStatus: z
+      .array(z.number().int().min(100).max(599))
+      .min(1)
+      .default([200, 202, 204, 404]),
+  })
+  .strict();
+
+const ConcurrencyControlBaseSchema = z
+  .object({
+    workers: z.number().int().min(1).max(100).default(5),
+    iterationsPerWorker: z.number().int().min(1).max(50).default(1),
+    releaseMode: ReleaseModeSchema.default('barrier'),
+    synchronizedStart: z.boolean().default(true),
+    trials: z.number().int().min(1).max(200).default(1),
+    interTrialDelayMs: z.number().int().min(0).max(30000).default(0),
+    requestTimeoutMs: z.number().int().min(50).max(60000).default(5000),
+    trialTimeoutMs: z.number().int().min(100).max(300000).default(30000),
+  })
+  .strict();
+
+const ConcurrencyControlSchema = ConcurrencyControlBaseSchema.superRefine((c, ctx) => {
+  if (c.trialTimeoutMs < c.requestTimeoutMs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['trialTimeoutMs'],
+      message: `trialTimeoutMs (${String(c.trialTimeoutMs)}) must be >= requestTimeoutMs (${String(c.requestTimeoutMs)}).`,
+    });
+  }
+});
+
+const InvariantRuleSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('max-successful-operations'),
+      maximum: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('min-successful-operations'),
+      minimum: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('exact-successful-operations'),
+      expected: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('numeric-minimum'),
+      source: z.enum(['finalState', 'initialState']).optional(),
+      path: z.string().min(1),
+      minimum: z.number(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('numeric-maximum'),
+      source: z.enum(['finalState', 'initialState']).optional(),
+      path: z.string().min(1),
+      maximum: z.number(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('numeric-equals'),
+      source: z.enum(['finalState', 'initialState']).optional(),
+      path: z.string().min(1),
+      expected: z.number(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('balance-conservation'),
+      path: z.string().min(1),
+      deltaPerAcceptedOperation: z.number(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('unique-values'),
+      source: z.enum(['acceptedResponses', 'finalState']),
+      extractKey: z.string().min(1).optional(),
+      path: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('no-duplicate-logical-effect'),
+      path: z.string().min(1).optional(),
+      maximumEffects: z.number().int().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('state-transition'),
+      path: z.string().min(1),
+      allowedFrom: z.array(z.unknown()).optional(),
+      allowedTo: z.array(z.unknown()).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('idempotency-consistency'),
+      extractKey: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      name: z.string().min(1),
+      type: z.literal('json-assertion'),
+      source: z.enum(['finalState', 'initialState']).optional(),
+      assertion: AssertionRuleSchema,
+    })
+    .strict(),
+]);
+
+const ScenarioSchema = z
+  .object({
+    id: z.string().min(1),
+    description: z.string().min(1).optional(),
+    concurrency: ConcurrencyControlSchema.default({
+      workers: 5,
+      iterationsPerWorker: 1,
+      releaseMode: 'barrier',
+      synchronizedStart: true,
+      trials: 1,
+      interTrialDelayMs: 0,
+      requestTimeoutMs: 5000,
+      trialTimeoutMs: 30000,
+    }),
+    setup: z.array(SetupStepSchema).max(20).optional(),
+    initialState: StateCheckSchema.optional(),
+    operation: ConcurrentOperationSchema,
+    reconcile: ReconcileSchema.optional(),
+    finalState: StateCheckSchema.optional(),
+    invariants: z.array(InvariantRuleSchema).min(1, 'At least one invariant must be configured.'),
+    cleanup: CleanupOperationSchema.optional(),
+  })
+  .strict();
+
+const QualityGateSchema = z
+  .object({
+    maxViolationTrials: z.number().int().min(0).default(0),
+    maxServerErrors: z.number().int().min(0).default(0),
+    failOnPreconditionFailure: z.boolean().default(true),
+    failOnUnknownOutcomes: z.boolean().default(true),
+    failOnIncompleteTrials: z.boolean().default(true),
+  })
+  .strict()
+  .default({
+    maxViolationTrials: 0,
+    maxServerErrors: 0,
+    failOnPreconditionFailure: true,
+    failOnUnknownOutcomes: true,
+    failOnIncompleteTrials: true,
+  });
+
+const DefaultsSchema = z
+  .object({
+    concurrency: ConcurrencyControlBaseSchema.partial().optional(),
+    qualityGate: QualityGateSchema.unwrap().partial().optional(),
+  })
+  .strict();
+
+export const RawRacePolicySchema = z
+  .object({
+    version: z.literal(1),
+    extends: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
+    defaults: DefaultsSchema.optional(),
+    target: z
+      .object({
+        baseUrl: NonSecretStringSchema,
+        environment: z.string().min(1),
+      })
+      .strict(),
+    safety: SafetyConfigSchema,
+    auth: z.record(z.string().min(1), AuthSchema).default({}),
+    scenario: ScenarioSchema,
+    qualityGate: QualityGateSchema,
+  })
+  .strict();
