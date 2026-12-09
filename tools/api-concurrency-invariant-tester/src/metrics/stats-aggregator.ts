@@ -124,7 +124,6 @@ export function buildRaceReport(params: {
       violationTrials += 1;
     } else if (trial.trialVerdict === 'precondition_failed') {
       preconditionFailures += 1;
-      incompleteTrials += 1;
     } else if (
       trial.trialVerdict === 'inconclusive' ||
       trial.trialVerdict === 'error' ||
@@ -187,6 +186,8 @@ export function buildRaceReport(params: {
   }
 
   const executedTrials = trials.length;
+  const unexecutedTrials = Math.max(0, policy.scenario.concurrency.trials - executedTrials);
+  incompleteTrials += unexecutedTrials;
   const successfulTrialRatePercent =
     executedTrials > 0 ? round2((passedTrials / executedTrials) * 100) : 0;
   const reconciliationSuccessRatePercent =

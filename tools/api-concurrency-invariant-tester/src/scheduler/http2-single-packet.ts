@@ -1,12 +1,13 @@
 import http2 from 'node:http2';
-import type { LookupFunction } from 'node:net';
-import { StringDecoder } from 'node:string_decoder';
 import type { AllowedEnvironment, HttpVerb, SafetyConfig } from '../domain/types.js';
 import {
   assertUrlSafetyPreFlight,
   verifyTargetAddressPreConnect,
 } from '../security/safety-guards.js';
 import {
+  createPinnedLookup,
+  decompressBoundedBody,
+  getSniServername,
   type HttpDispatchResult,
   type LoadedTlsOptions,
   tryParseJsonBody,
@@ -20,6 +21,12 @@ export interface BatchHttpRequestItem {
   timeoutMs: number;
 }
 
+interface PendingStreamController {
+  finishWithError: (message: string) => void;
+  closeStream: () => void;
+  flushFinalPacket: () => void;
+}
+
 export async function executeHttp2SinglePacketBatch(
   items: BatchHttpRequestItem[],
   options: {
@@ -27,6 +34,7 @@ export async function executeHttp2SinglePacketBatch(
     environment: AllowedEnvironment;
     tlsOptions?: LoadedTlsOptions;
     signal?: AbortSignal;
+    preFlushDelayMs?: number;
   },
 ): Promise<HttpDispatchResult[]> {
   if (items.length === 0) {
@@ -46,18 +54,34 @@ export async function executeHttp2SinglePacketBatch(
     options.environment,
   );
 
-  const lookupFn: LookupFunction | undefined = pinned
-    ? (_hostname, _opts, cb) => {
-        cb(null, pinned.address, pinned.family);
-      }
-    : undefined;
+  if (options.signal?.aborted) {
+    const now = performance.now();
+    return items.map(() => ({
+      status: null,
+      headers: {},
+      setCookies: [],
+      bodyText: '',
+      parsedJson: undefined,
+      hasValidJson: false,
+      bytesReceived: 0,
+      timedOut: false,
+      cancelled: true,
+      truncated: false,
+      transportError: 'Request aborted before HTTP/2 batch dispatch',
+      invokedAtMs: now,
+      completedAtMs: now,
+    }));
+  }
 
+  const lookupFn = createPinnedLookup(pinned);
   const isHttps = originUrl.protocol === 'https:';
+  const sniServername = isHttps ? getSniServername(originUrl.hostname) : undefined;
+
   const session = http2.connect(originUrl.origin, {
     ...(lookupFn ? { lookup: lookupFn } : {}),
     ...(isHttps
       ? {
-          servername: originUrl.hostname,
+          ...(sniServername !== undefined ? { servername: sniServername } : {}),
           rejectUnauthorized: options.tlsOptions?.rejectUnauthorized ?? true,
           ...(options.tlsOptions?.ca ? { ca: options.tlsOptions.ca } : {}),
           ...(options.tlsOptions?.cert ? { cert: options.tlsOptions.cert } : {}),
@@ -112,10 +136,28 @@ export async function executeHttp2SinglePacketBatch(
     }));
   }
 
+  const controllers: PendingStreamController[] = [];
+
+  const onSessionError = (err: unknown): void => {
+    const msg = err instanceof Error ? err.message : 'HTTP/2 session error';
+    for (const ctrl of controllers) {
+      ctrl.finishWithError(msg);
+    }
+  };
+  const onSessionGoaway = (): void => {
+    for (const ctrl of controllers) {
+      ctrl.finishWithError('HTTP/2 session received GOAWAY');
+    }
+  };
+  session.on('error', onSessionError);
+  session.on('goaway', onSessionGoaway);
+
+  let releaseInvokedAtMs = performance.now();
+
   const streamPromises = items.map((item) => {
     return new Promise<HttpDispatchResult>((resolve) => {
-      const invokedAtMs = performance.now();
       if (options.signal?.aborted) {
+        const now = performance.now();
         resolve({
           status: null,
           headers: {},
@@ -128,8 +170,8 @@ export async function executeHttp2SinglePacketBatch(
           cancelled: true,
           truncated: false,
           transportError: 'Request aborted before HTTP/2 stream dispatch',
-          invokedAtMs,
-          completedAtMs: performance.now(),
+          invokedAtMs: now,
+          completedAtMs: now,
         });
         return;
       }
@@ -147,6 +189,9 @@ export async function executeHttp2SinglePacketBatch(
         reqHeaders[lower] = v;
       }
 
+      const bodyBuf =
+        item.body !== undefined && item.body.length > 0 ? Buffer.from(item.body, 'utf8') : null;
+
       let settled = false;
       let timedOut = false;
       let cancelled = false;
@@ -154,8 +199,7 @@ export async function executeHttp2SinglePacketBatch(
       let status: number | null = null;
       const respHeaders: Record<string, string> = {};
       const setCookies: string[] = [];
-      const decoder = new StringDecoder('utf8');
-      const chunks: string[] = [];
+      const chunks: Buffer[] = [];
       let bytesReceived = 0;
 
       const finish = (transportError: string | null): void => {
@@ -165,36 +209,48 @@ export async function executeHttp2SinglePacketBatch(
         settled = true;
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
-        const bodyText = chunks.join('') + decoder.end();
-        const { parsedJson, hasValidJson } = tryParseJsonBody(bodyText);
+        const rawBuf = Buffer.concat(chunks);
+        const decoded = decompressBoundedBody(
+          rawBuf,
+          respHeaders['content-encoding'],
+          options.safety.maxResponseBytes,
+          truncated,
+        );
+        const { parsedJson, hasValidJson } = tryParseJsonBody(decoded.text);
         resolve({
           status,
           headers: respHeaders,
           setCookies,
-          bodyText,
+          bodyText: decoded.text,
           parsedJson,
           hasValidJson,
-          bytesReceived,
+          bytesReceived: decoded.bytesReceived,
           timedOut,
           cancelled,
-          truncated,
+          truncated: decoded.truncated,
           transportError,
-          invokedAtMs,
+          invokedAtMs: releaseInvokedAtMs,
           completedAtMs: performance.now(),
         });
       };
 
-      const stream = session.request(reqHeaders);
+      const stream = session.request(reqHeaders, {
+        endStream: bodyBuf === null ? false : false,
+      });
 
       const timer = setTimeout(() => {
         timedOut = true;
-        stream.close(http2.constants.NGHTTP2_CANCEL);
+        if (!stream.closed && !stream.destroyed) {
+          stream.close(http2.constants.NGHTTP2_CANCEL);
+        }
         finish(`Request timed out after ${String(item.timeoutMs)}ms`);
       }, item.timeoutMs);
 
       const onAbort = (): void => {
         cancelled = true;
-        stream.close(http2.constants.NGHTTP2_CANCEL);
+        if (!stream.closed && !stream.destroyed) {
+          stream.close(http2.constants.NGHTTP2_CANCEL);
+        }
         finish('Request cancelled');
       };
 
@@ -242,35 +298,83 @@ export async function executeHttp2SinglePacketBatch(
             options.safety.maxResponseBytes - (bytesReceived - chunk.byteLength),
           );
           if (allowed > 0) {
-            chunks.push(decoder.write(chunk.subarray(0, allowed)));
+            chunks.push(chunk.subarray(0, allowed));
           }
           truncated = true;
           bytesReceived = options.safety.maxResponseBytes;
-          stream.close(http2.constants.NGHTTP2_NO_ERROR);
+          if (!stream.closed && !stream.destroyed) {
+            stream.close(http2.constants.NGHTTP2_NO_ERROR);
+          }
           finish(null);
           return;
         }
-        chunks.push(decoder.write(chunk));
+        chunks.push(chunk);
       });
 
       stream.on('end', () => {
         finish(null);
       });
 
+      stream.on('close', () => {
+        if (!settled) {
+          finish(status === null ? 'HTTP/2 stream closed before response completed' : null);
+        }
+      });
+
       stream.on('error', (err: unknown) => {
         finish(err instanceof Error ? err.message : String(err));
       });
 
-      if (item.body !== undefined && item.body.length > 0) {
-        stream.write(item.body);
+      // Pre-stage prefix bytes (everything except final byte) without END_STREAM
+      if (bodyBuf && bodyBuf.byteLength > 1) {
+        stream.write(bodyBuf.subarray(0, bodyBuf.byteLength - 1));
       }
-      stream.end();
+
+      controllers.push({
+        finishWithError: (msg) => finish(msg),
+        closeStream: () => {
+          if (!stream.closed && !stream.destroyed) {
+            stream.close(http2.constants.NGHTTP2_CANCEL);
+          }
+        },
+        flushFinalPacket: () => {
+          if (settled || stream.closed || stream.destroyed) {
+            return;
+          }
+          if (bodyBuf && bodyBuf.byteLength > 0) {
+            stream.end(bodyBuf.subarray(bodyBuf.byteLength - 1));
+          } else {
+            stream.end();
+          }
+        },
+      });
     });
   });
+
+  // Allow staged prefixes to flush, then cork underlying socket and flush all END_STREAM frames together
+  const preFlushDelay = options.preFlushDelayMs ?? 15;
+  if (preFlushDelay > 0 && !options.signal?.aborted) {
+    await new Promise<void>((resolve) => setTimeout(resolve, preFlushDelay));
+  }
+
+  const rawSocket = session.socket as { cork?: () => void; uncork?: () => void } | undefined;
+  rawSocket?.cork?.();
+  try {
+    releaseInvokedAtMs = performance.now();
+    for (const ctrl of controllers) {
+      ctrl.flushFinalPacket();
+    }
+  } finally {
+    rawSocket?.uncork?.();
+  }
 
   try {
     return await Promise.all(streamPromises);
   } finally {
-    session.close();
+    session.off('error', onSessionError);
+    session.off('goaway', onSessionGoaway);
+    if (!session.closed && !session.destroyed) {
+      session.close();
+    }
   }
 }

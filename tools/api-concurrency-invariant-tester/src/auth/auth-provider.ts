@@ -1,8 +1,16 @@
+import {
+  collectEnvRefsFromString,
+  requireEnvVarValue,
+  resolveEnvPlaceholders,
+} from '../config/env-resolver.js';
 import { EXIT_CODES } from '../cli/exit-codes.js';
-import { resolveEnvPlaceholders, requireEnvVarValue } from '../config/env-resolver.js';
 import { RaceGuardError } from '../domain/errors.js';
 import type { AuthConfig, RacePolicyDocument } from '../domain/types.js';
-import { dispatchPinnedHttpRequest, loadTlsRequestOptions } from '../scheduler/http1-client.js';
+import {
+  dispatchPinnedHttpRequest,
+  loadTlsRequestOptions,
+  type LoadedTlsOptions,
+} from '../scheduler/http1-client.js';
 import { extractJsonPathValues } from '../verifier/assertions.js';
 
 export interface ResolvedAuthMaterial {
@@ -10,6 +18,20 @@ export interface ResolvedAuthMaterial {
   queryParams: Record<string, string>;
   secretValues: string[];
   refreshIfExpired?: () => Promise<void>;
+}
+
+function collectEnvRefsRecursive(val: unknown, out: Set<string>): void {
+  if (typeof val === 'string') {
+    collectEnvRefsFromString(val, out);
+  } else if (Array.isArray(val)) {
+    for (const item of val) {
+      collectEnvRefsRecursive(item, out);
+    }
+  } else if (val !== null && typeof val === 'object') {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      collectEnvRefsRecursive(v, out);
+    }
+  }
 }
 
 export function collectAuthEnvVars(authMap: Record<string, AuthConfig>): string[] {
@@ -38,6 +60,13 @@ export function collectAuthEnvVars(authMap: Record<string, AuthConfig>): string[
         vars.add(auth.clientSecretEnv);
         break;
       case 'login':
+        collectEnvRefsFromString(auth.url, vars);
+        if (auth.headers) {
+          collectEnvRefsRecursive(auth.headers, vars);
+        }
+        if (auth.body !== undefined) {
+          collectEnvRefsRecursive(auth.body, vars);
+        }
         break;
     }
   }
@@ -60,17 +89,30 @@ async function resolveSingleAuth(
   auth: AuthConfig,
   policy: RacePolicyDocument,
   env: Record<string, string | undefined>,
+  tlsOptions: LoadedTlsOptions,
+  secretSink?: Set<string>,
 ): Promise<ResolvedAuthMaterial> {
+  const recordSecret = (val: string, list: string[]): void => {
+    if (val.length > 0) {
+      if (!list.includes(val)) {
+        list.push(val);
+      }
+      secretSink?.add(val);
+    }
+  };
+
   switch (auth.type) {
     case 'none':
       return { headers: {}, queryParams: {}, secretValues: [] };
 
     case 'bearer': {
       const token = requireEnvVarValue(auth.tokenEnv, env);
+      const secrets: string[] = [];
+      recordSecret(token, secrets);
       return {
         headers: { Authorization: `Bearer ${token}` },
         queryParams: {},
-        secretValues: [token],
+        secretValues: secrets,
       };
     }
 
@@ -78,51 +120,57 @@ async function resolveSingleAuth(
       const user = requireEnvVarValue(auth.usernameEnv, env);
       const pass = requireEnvVarValue(auth.passwordEnv, env);
       const encoded = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
+      const secrets: string[] = [];
+      recordSecret(pass, secrets);
+      recordSecret(encoded, secrets);
       return {
         headers: { Authorization: `Basic ${encoded}` },
         queryParams: {},
-        secretValues: [pass, encoded],
+        secretValues: secrets,
       };
     }
 
     case 'apiKey': {
       const key = requireEnvVarValue(auth.keyEnv, env);
+      const secrets: string[] = [];
+      recordSecret(key, secrets);
       if (auth.in === 'header') {
         return {
           headers: { [auth.name]: key },
           queryParams: {},
-          secretValues: [key],
+          secretValues: secrets,
         };
       }
       return {
         headers: {},
         queryParams: { [auth.name]: key },
-        secretValues: [key],
+        secretValues: secrets,
       };
     }
 
     case 'customHeaders': {
       const headers: Record<string, string> = {};
-      const secretValues: string[] = [];
+      const secrets: string[] = [];
       for (const [headerName, envVarName] of Object.entries(auth.headersEnv)) {
         const val = requireEnvVarValue(envVarName, env);
         headers[headerName] = val;
-        secretValues.push(val);
+        recordSecret(val, secrets);
       }
-      return { headers, queryParams: {}, secretValues };
+      return { headers, queryParams: {}, secretValues: secrets };
     }
 
     case 'oauth2ClientCredentials': {
       const clientId = requireEnvVarValue(auth.clientIdEnv, env);
       const clientSecret = requireEnvVarValue(auth.clientSecretEnv, env);
-      const tlsOptions = loadTlsRequestOptions(policy.safety.tls);
 
       let expiresAtMs = 0;
+      let inFlightRefresh: Promise<void> | null = null;
       const material: ResolvedAuthMaterial = {
         headers: {},
         queryParams: {},
-        secretValues: [clientSecret],
+        secretValues: [],
       };
+      recordSecret(clientSecret, material.secretValues);
 
       const fetchToken = async (): Promise<void> => {
         const form = new URLSearchParams();
@@ -172,25 +220,29 @@ async function resolveSingleAuth(
             : 300;
         expiresAtMs = Date.now() + Math.max(5, expiresInSec - 15) * 1000;
         material.headers['Authorization'] = `Bearer ${accessToken}`;
-        if (!material.secretValues.includes(accessToken)) {
-          material.secretValues.push(accessToken);
-        }
+        recordSecret(accessToken, material.secretValues);
       };
 
       await fetchToken();
       material.refreshIfExpired = async (): Promise<void> => {
-        if (Date.now() >= expiresAtMs) {
-          await fetchToken();
+        if (Date.now() < expiresAtMs) {
+          return;
         }
+        if (!inFlightRefresh) {
+          inFlightRefresh = fetchToken().finally(() => {
+            inFlightRefresh = null;
+          });
+        }
+        await inFlightRefresh;
       };
       return material;
     }
 
     case 'login': {
-      const tlsOptions = loadTlsRequestOptions(policy.safety.tls);
       const missingVars = new Set<string>();
       const secretValues: string[] = [];
-      const envCtx = { env, missingVars, resolvedValues: secretValues };
+      const resolvedEnvValues: string[] = [];
+      const envCtx = { env, missingVars, resolvedValues: resolvedEnvValues };
 
       const resolvedUrl = resolveEnvPlaceholders(auth.url, envCtx);
       const resolvedHeaders: Record<string, string> = {};
@@ -226,6 +278,10 @@ async function resolveSingleAuth(
             resolvedHeaders['Content-Type'] = 'application/json';
           }
         }
+      }
+
+      for (const s of resolvedEnvValues) {
+        recordSecret(s, secretValues);
       }
 
       if (missingVars.size > 0) {
@@ -273,14 +329,14 @@ async function resolveSingleAuth(
         const headerName = auth.headerName ?? 'Authorization';
         const prefix = auth.tokenPrefix ?? 'Bearer ';
         headers[headerName] = `${prefix}${tokenStr}`;
-        secretValues.push(tokenStr);
+        recordSecret(tokenStr, secretValues);
       }
 
       if (auth.captureCookies) {
         const cookieHeader = buildCookieHeaderFromSetCookies(res.setCookies);
         if (cookieHeader) {
           headers['Cookie'] = cookieHeader;
-          secretValues.push(cookieHeader);
+          recordSecret(cookieHeader, secretValues);
         }
       }
 
@@ -292,10 +348,22 @@ async function resolveSingleAuth(
 export async function resolveAllAuthMaterial(
   policy: RacePolicyDocument,
   env: Record<string, string | undefined> = process.env,
+  options: { policyBaseDir?: string; secretSink?: Set<string> } = {},
 ): Promise<Map<string, ResolvedAuthMaterial>> {
   const result = new Map<string, ResolvedAuthMaterial>();
+  const tlsOptions = loadTlsRequestOptions(
+    policy.safety.tls,
+    options.policyBaseDir ?? process.cwd(),
+  );
   for (const [name, auth] of Object.entries(policy.auth)) {
-    const resolved = await resolveSingleAuth(name, auth, policy, env);
+    const resolved = await resolveSingleAuth(
+      name,
+      auth,
+      policy,
+      env,
+      tlsOptions,
+      options.secretSink,
+    );
     result.set(name, resolved);
   }
   return result;

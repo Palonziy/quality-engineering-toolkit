@@ -36,45 +36,148 @@ function normalizeIpv4Tuple(ip: string): [number, number, number, number] | null
   return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
 }
 
-function extractIpv4FromMappedIpv6(clean: string): string | null {
-  const mappedPrefixMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(.+)$/i.exec(clean);
-  if (!mappedPrefixMatch?.[1]) return null;
-  const rest = mappedPrefixMatch[1];
-  if (normalizeIpv4Tuple(rest)) return rest;
-  const hexParts = rest.split(':');
-  if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/i.test(p))) {
-    const hi = Number.parseInt(hexParts[0] ?? '0', 16);
-    const lo = Number.parseInt(hexParts[1] ?? '0', 16);
-    return `${String((hi >> 8) & 0xff)}.${String(hi & 0xff)}.${String((lo >> 8) & 0xff)}.${String(lo & 0xff)}`;
+function expandIpv6Groups(raw: string): number[] | null {
+  const clean =
+    raw
+      .replace(/^\[|\]$/g, '')
+      .split('%')[0]
+      ?.toLowerCase() ?? '';
+  if (!clean.includes(':')) return null;
+
+  let working = clean;
+  // Handle embedded dotted IPv4 at end (e.g. ::ffff:169.254.169.254 or 64:ff9b::169.254.169.254)
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = normalizeIpv4Tuple(tail);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const sides = working.split('::');
+  if (sides.length > 2) return null;
+
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(Number.parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroups(sides[0] ?? '');
+  const right = sides.length === 2 ? parseGroups(sides[1] ?? '') : [];
+  if (!left || !right) return null;
+
+  if (sides.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function extractEmbeddedIpv4FromIpv6(clean: string): string | null {
+  const groups = expandIpv6Groups(clean);
+  if (!groups || groups.length !== 8) return null;
+
+  const isMappedV4 =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff;
+
+  const isNat64 =
+    groups[0] === 0x0064 &&
+    groups[1] === 0xff9b &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0;
+
+  if (isMappedV4 || isNat64) {
+    const g6 = groups[6] ?? 0;
+    const g7 = groups[7] ?? 0;
+    return `${String((g6 >> 8) & 0xff)}.${String(g6 & 0xff)}.${String((g7 >> 8) & 0xff)}.${String(g7 & 0xff)}`;
   }
   return null;
 }
 
+export function isProductionHostname(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return /(?:^|[._-])(?:prod|production)(?:[._-]|$)/i.test(clean);
+}
+
 export function isLoopbackAddress(rawHostOrIp: string): boolean {
   const clean = rawHostOrIp.replace(/^\[|\]$/g, '').toLowerCase();
-  if (clean === 'localhost' || clean === '::1') return true;
+  if (clean === 'localhost') return true;
+  const groups = expandIpv6Groups(clean);
+  if (
+    groups &&
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1
+  ) {
+    return true;
+  }
   const v4 = normalizeIpv4Tuple(clean);
   if (v4 && v4[0] === 127) return true;
-  const mappedV4 = extractIpv4FromMappedIpv6(clean);
-  return mappedV4 ? isLoopbackAddress(mappedV4) : false;
+  const embeddedV4 = extractEmbeddedIpv4FromIpv6(clean);
+  return embeddedV4 ? isLoopbackAddress(embeddedV4) : false;
 }
 
 export function isCloudMetadataIp(rawIp: string): boolean {
   const clean = rawIp.replace(/^\[|\]$/g, '').toLowerCase();
-  if (clean === '169.254.169.254' || clean === '100.100.100.200' || clean === 'fd00:ec2::254') {
+  if (clean === '169.254.169.254' || clean === '169.254.170.2' || clean === '100.100.100.200') {
     return true;
   }
-  const mappedV4 = extractIpv4FromMappedIpv6(clean);
-  return mappedV4 ? isCloudMetadataIp(mappedV4) : false;
+  const groups = expandIpv6Groups(clean);
+  if (
+    groups &&
+    groups[0] === 0xfd00 &&
+    groups[1] === 0x0ec2 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 0x0254
+  ) {
+    return true;
+  }
+  const embeddedV4 = extractEmbeddedIpv4FromIpv6(clean);
+  return embeddedV4 ? isCloudMetadataIp(embeddedV4) : false;
 }
 
 export function isPrivateOrLinkLocalIp(rawIp: string): boolean {
   const clean = rawIp.replace(/^\[|\]$/g, '').toLowerCase();
-  const mappedV4 = extractIpv4FromMappedIpv6(clean);
-  if (mappedV4) return isPrivateOrLinkLocalIp(mappedV4);
-  if (clean.startsWith('::ffff:') || /^(?:0{1,4}:){5}ffff:/i.test(clean)) return true;
-  if (clean === '::' || clean === '::1') return true;
-  if (/^(?:fe[89a-f]|fc|fd|ff[0-9a-f]{0,2}:|64:ff9b:)/i.test(clean)) return true;
+  const embeddedV4 = extractEmbeddedIpv4FromIpv6(clean);
+  if (embeddedV4) return isPrivateOrLinkLocalIp(embeddedV4);
+  const groups = expandIpv6Groups(clean);
+  if (groups) {
+    const g0 = groups[0] ?? 0;
+    const isAllZero = groups.every((g) => g === 0);
+    if (isAllZero) return true;
+    if (g0 === 0 && groups[7] === 1 && groups.slice(0, 7).every((g) => g === 0)) return true;
+    // fe80::/10, fc00::/7, ff00::/8, 64:ff9b::/96
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    if ((g0 & 0xff00) === 0xff00) return true;
+    if (g0 === 0x0064 && groups[1] === 0xff9b) return true;
+    return false;
+  }
   const v4 = normalizeIpv4Tuple(clean);
   if (!v4) return false;
   const [a, b] = v4;
@@ -130,7 +233,7 @@ export function assertUrlSafetyPreFlight(
     );
   }
 
-  if (!label.startsWith('auth.') && /(?:^|\.)(?:prod|production)(?:\.|$)/i.test(hostClean)) {
+  if (!label.startsWith('auth.') && isProductionHostname(hostClean)) {
     throw new CliUsageError(
       `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern.`,
     );

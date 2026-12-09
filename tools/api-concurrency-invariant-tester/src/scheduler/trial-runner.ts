@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import { resolveAllAuthMaterial, type ResolvedAuthMaterial } from '../auth/auth-provider.js';
 import { createTrialTemplateContext } from '../config/template-vars.js';
 import type {
@@ -11,11 +13,16 @@ import type {
 } from '../domain/types.js';
 import { buildRaceReport } from '../metrics/stats-aggregator.js';
 import { formatSafeSummary } from '../security/redaction.js';
-import { assertPolicySafetyPreFlight } from '../security/safety-guards.js';
+import {
+  assertPolicySafetyPreFlight,
+  verifyTargetAddressPreConnect,
+  type VerifiedTargetAddress,
+} from '../security/safety-guards.js';
 import { classifyHttpOperation, extractOperationFields } from '../verifier/classifier.js';
 import { evaluateInvariants } from '../verifier/invariant-engine.js';
 import { reconcileUnknownOutcomes } from '../verifier/reconciler.js';
 import {
+  abortableDelay,
   executeCleanupStep,
   executeSetupSteps,
   executeStateCheck,
@@ -24,7 +31,9 @@ import {
 } from '../verifier/state-fetcher.js';
 import { ReleaseBarrier, RequestBudget } from './barrier.js';
 import {
+  createPinnedLookup,
   dispatchPinnedHttpRequest,
+  getSniServername,
   loadTlsRequestOptions,
   type HttpDispatchResult,
   type LoadedTlsOptions,
@@ -34,6 +43,8 @@ import { executeHttp2SinglePacketBatch, type BatchHttpRequestItem } from './http
 
 export interface RunRaceOptions {
   allowWrites?: boolean;
+  policyBaseDir?: string;
+  initialSecretValues?: ReadonlyArray<string>;
   signal?: AbortSignal;
   env?: Record<string, string | undefined>;
 }
@@ -55,7 +66,27 @@ function mutatePayloadField(
     return baseBody;
   }
   const clone = structuredClone(baseBody) as Record<string, unknown>;
-  clone[fieldPath] = mutationValue;
+  const parts = fieldPath
+    .replace(/^\$\.?/, '')
+    .split('.')
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return clone;
+  }
+  let cursor: Record<string, unknown> = clone;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const key = parts[i];
+    if (!key) continue;
+    const next = cursor[key];
+    if (next === null || typeof next !== 'object' || Array.isArray(next)) {
+      return clone;
+    }
+    cursor = next as Record<string, unknown>;
+  }
+  const leaf = parts[parts.length - 1];
+  if (leaf) {
+    cursor[leaf] = mutationValue;
+  }
   return clone;
 }
 
@@ -99,7 +130,7 @@ async function prepareIterationOperations(params: {
       if (idem.bodyField) {
         overrideBody = injectIdempotencyBodyField(operation.body, idem.bodyField, idempotencyKey);
       }
-      if (idem.mode === 'same-key-different-payload') {
+      if (idem.mode === 'same-key-different-payload' && w > 0) {
         overrideBody = mutatePayloadField(
           overrideBody !== undefined ? overrideBody : operation.body,
           idem.mutateField,
@@ -108,7 +139,46 @@ async function prepareIterationOperations(params: {
       }
     }
 
-    const material = await resolveHttpSpecMaterial(operation, ctx, overrideBody, overrideHeaders);
+    const perOpVars: Record<string, string> = {
+      ...ctx.templateVars,
+      WORKER_INDEX: String(w),
+      ITERATION_INDEX: String(iterationIndex),
+      OP_ID: opId,
+      ...(idempotencyKey !== undefined ? { IDEMPOTENCY_KEY: idempotencyKey } : {}),
+    };
+    const perOpTypedVars: Record<string, unknown> = {
+      ...ctx.runtimeTypedVars,
+      WORKER_INDEX: w,
+      ITERATION_INDEX: iterationIndex,
+      OP_ID: opId,
+      ...(idempotencyKey !== undefined ? { IDEMPOTENCY_KEY: idempotencyKey } : {}),
+    };
+
+    const row = operation.workerData?.[w % operation.workerData.length];
+    if (row) {
+      for (const [k, v] of Object.entries(row)) {
+        perOpVars[k] = String(v);
+        perOpTypedVars[k] = v;
+      }
+    }
+
+    const poolAuthName = operation.authPool
+      ? operation.authPool[w % operation.authPool.length]
+      : undefined;
+
+    const perOpCtx: ExecutedRequestContext = {
+      ...ctx,
+      templateVars: perOpVars,
+      runtimeTypedVars: perOpTypedVars,
+    };
+
+    const material = await resolveHttpSpecMaterial(
+      operation,
+      perOpCtx,
+      overrideBody,
+      overrideHeaders,
+      poolAuthName,
+    );
 
     prepared.push({
       opId,
@@ -131,13 +201,27 @@ async function prepareIterationOperations(params: {
 async function runSingleTrial(params: {
   trialIndex: number;
   policy: RacePolicyDocument;
+  policyBaseDir: string;
   authMap: Map<string, ResolvedAuthMaterial>;
   tlsOptions: LoadedTlsOptions;
   budget: RequestBudget;
-  secretValues: string[];
+  secretSet: Set<string>;
+  pinnedTarget: VerifiedTargetAddress | null;
+  keepAliveAgent: http.Agent | https.Agent;
   parentSignal?: AbortSignal;
 }): Promise<TrialRecord> {
-  const { trialIndex, policy, authMap, tlsOptions, budget, secretValues, parentSignal } = params;
+  const {
+    trialIndex,
+    policy,
+    policyBaseDir,
+    authMap,
+    tlsOptions,
+    budget,
+    secretSet,
+    pinnedTarget,
+    keepAliveAgent,
+    parentSignal,
+  } = params;
 
   const trialId = `trial-${String(trialIndex + 1)}-${randomUUID().slice(0, 8)}`;
   const startedAtIso = new Date().toISOString();
@@ -165,11 +249,17 @@ async function runSingleTrial(params: {
   const templateVars = createTrialTemplateContext(trialIndex);
   const ctx: ExecutedRequestContext = {
     policy,
+    policyBaseDir,
     authMap,
     templateVars,
+    runtimeTypedVars: {
+      TRIAL_INDEX: trialIndex,
+      TRIAL_UUID: templateVars['TRIAL_UUID'] ?? '',
+    },
     tlsOptions,
     budget,
-    secretValues,
+    secretSet,
+    agent: keepAliveAgent,
     signal: trialAbort.signal,
   };
 
@@ -177,7 +267,7 @@ async function runSingleTrial(params: {
   let cleanupStatus: TrialRecord['cleanupStatus'];
 
   const operations: OperationRecord[] = [];
-  const startTimestamps: number[] = [];
+  const iterationSkews: number[] = [];
 
   try {
     const setupRes = await executeSetupSteps(policy.scenario.setup, ctx);
@@ -278,19 +368,24 @@ async function runSingleTrial(params: {
               safety: policy.safety,
               environment: policy.target.environment,
               tlsOptions,
+              pinnedAddress: pinnedTarget,
+              agent: keepAliveAgent,
+              budget: ctx.budget,
               signal: trialAbort.signal,
             });
           }),
         );
       }
 
+      const iterStartTimestamps: number[] = [];
+      const secrets = Array.from(secretSet);
       for (let i = 0; i < prepared.length; i += 1) {
         const meta = prepared[i];
         const dispatch = dispatches[i];
         if (!meta || !dispatch) {
           continue;
         }
-        startTimestamps.push(dispatch.invokedAtMs);
+        iterStartTimestamps.push(dispatch.invokedAtMs);
         const classification = classifyHttpOperation(dispatch, policy.scenario.operation);
         const extracted = extractOperationFields(dispatch, policy.scenario.operation.extract);
         const opRecord: OperationRecord = {
@@ -306,35 +401,49 @@ async function runSingleTrial(params: {
           extracted,
           ...(dispatch.transportError
             ? {
-                errorSummary: formatSafeSummary(dispatch.transportError, true, secretValues),
+                errorSummary: formatSafeSummary(dispatch.transportError, true, secrets),
               }
             : {}),
         };
         operations.push(opRecord);
       }
+
+      if (iterStartTimestamps.length > 1) {
+        const skew = Math.max(...iterStartTimestamps) - Math.min(...iterStartTimestamps);
+        iterationSkews.push(skew);
+      }
     }
 
-    const reconcileRes = await reconcileUnknownOutcomes(operations, policy.scenario.reconcile, ctx);
+    const reconcileRes = await reconcileUnknownOutcomes(
+      operations,
+      policy.scenario.reconcile,
+      ctx,
+      policy.scenario.invariants,
+    );
 
     const finalCheck = await executeStateCheck(policy.scenario.finalState, ctx, 'finalState');
 
+    const secretsNow = Array.from(secretSet);
     const invariantResults = evaluateInvariants(policy.scenario.invariants, {
       operations,
       ...(policy.scenario.initialState ? { initialState: initialCheck.snapshot } : {}),
+      initialStateHeaders: initialCheck.headers,
       initialStateJson: initialCheck.parsedJson,
       initialStateHasJson: initialCheck.hasValidJson,
       ...(policy.scenario.finalState ? { finalState: finalCheck.snapshot } : {}),
+      finalStateHeaders: finalCheck.headers,
       finalStateJson: finalCheck.parsedJson,
       finalStateHasJson: finalCheck.hasValidJson,
       reconcileEffectCount: reconcileRes.summary.observedEffectCount,
+      runtimeVars: ctx.templateVars,
+      runtimeTypedVars: ctx.runtimeTypedVars,
+      secretValues: secretsNow,
     });
 
     cleanupStatus = await executeCleanupStep(policy.scenario.cleanup, ctx);
 
     const clientStartSkewMs =
-      startTimestamps.length > 1
-        ? Math.round((Math.max(...startTimestamps) - Math.min(...startTimestamps)) * 100) / 100
-        : 0;
+      iterationSkews.length > 0 ? Math.round(Math.max(...iterationSkews) * 100) / 100 : 0;
 
     let trialVerdict: TrialVerdict = 'passed';
     let verdictReason: string | null = null;
@@ -342,6 +451,10 @@ async function runSingleTrial(params: {
     if (parentSignal?.aborted || timeoutState.timedOut) {
       trialVerdict = 'cancelled';
       verdictReason = timeoutState.timedOut ? 'Trial timed out' : 'Run cancelled';
+    } else if (invariantResults.some((r) => !r.passed && !r.inconclusive)) {
+      const failedInv = invariantResults.find((r) => !r.passed && !r.inconclusive);
+      trialVerdict = 'invariant_violated';
+      verdictReason = failedInv?.message ?? 'Business invariant violated';
     } else if (policy.scenario.finalState && !finalCheck.snapshot.passed) {
       trialVerdict = 'inconclusive';
       verdictReason = finalCheck.snapshot.errorMessage ?? 'finalState check failed';
@@ -349,10 +462,6 @@ async function runSingleTrial(params: {
       const inc = invariantResults.find((r) => !r.passed && r.inconclusive);
       trialVerdict = 'inconclusive';
       verdictReason = inc?.message ?? 'Invariant evaluation inconclusive';
-    } else if (invariantResults.some((r) => !r.passed)) {
-      const failedInv = invariantResults.find((r) => !r.passed);
-      trialVerdict = 'invariant_violated';
-      verdictReason = failedInv?.message ?? 'Business invariant violated';
     }
 
     return {
@@ -366,7 +475,7 @@ async function runSingleTrial(params: {
       ...(policy.scenario.initialState ? { initialState: initialCheck.snapshot } : {}),
       operations,
       ...(policy.scenario.finalState ? { finalState: finalCheck.snapshot } : {}),
-      ...(reconcileRes.summary.unknownCount > 0 || policy.scenario.reconcile
+      ...(reconcileRes.summary.unknownCount > 0 || reconcileRes.summary.observedEffectCount !== null
         ? { reconciliationSummary: reconcileRes.summary }
         : {}),
       invariantResults,
@@ -389,7 +498,7 @@ async function runSingleTrial(params: {
       invariantResults: [],
       cleanupStatus,
       trialVerdict: parentSignal?.aborted || timeoutState.timedOut ? 'cancelled' : 'error',
-      verdictReason: formatSafeSummary(msg, true, secretValues),
+      verdictReason: formatSafeSummary(msg, true, Array.from(secretSet)),
     };
   } finally {
     clearTimeout(trialTimer);
@@ -407,15 +516,41 @@ export async function executeRaceSuite(
   assertPolicySafetyPreFlight(policy, { allowWrites });
 
   const env = options.env ?? process.env;
-  const authMap = await resolveAllAuthMaterial(policy, env);
-  const tlsOptions = loadTlsRequestOptions(policy.safety.tls);
+  const policyBaseDir = options.policyBaseDir ?? process.cwd();
+  const secretSet = new Set<string>(options.initialSecretValues ?? []);
+  const authMap = await resolveAllAuthMaterial(policy, env, {
+    policyBaseDir,
+    secretSink: secretSet,
+  });
+  const tlsOptions = loadTlsRequestOptions(policy.safety.tls, policyBaseDir);
 
-  const secretValues: string[] = [];
-  for (const auth of authMap.values()) {
-    for (const s of auth.secretValues) {
-      secretValues.push(s);
-    }
-  }
+  const pinnedTarget = await verifyTargetAddressPreConnect(
+    policy.target.baseUrl,
+    policy.safety,
+    policy.target.environment,
+  );
+  const parsedTarget = new URL(policy.target.baseUrl);
+  const isHttps = parsedTarget.protocol === 'https:';
+  const lookup = createPinnedLookup(pinnedTarget);
+  const sni = isHttps ? getSniServername(parsedTarget.hostname) : undefined;
+  const maxSockets = Math.max(10, policy.scenario.concurrency.workers + 2);
+
+  const keepAliveAgent: http.Agent | https.Agent = isHttps
+    ? new https.Agent({
+        keepAlive: true,
+        maxSockets,
+        ...(lookup ? { lookup } : {}),
+        ...(sni !== undefined ? { servername: sni } : {}),
+        rejectUnauthorized: tlsOptions.rejectUnauthorized,
+        ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
+        ...(tlsOptions.cert ? { cert: tlsOptions.cert } : {}),
+        ...(tlsOptions.key ? { key: tlsOptions.key } : {}),
+      })
+    : new http.Agent({
+        keepAlive: true,
+        maxSockets,
+        ...(lookup ? { lookup } : {}),
+      });
 
   const budget = new RequestBudget(policy.safety.maxTotalRequests);
   const suiteStartMs = performance.now();
@@ -424,43 +559,47 @@ export async function executeRaceSuite(
 
   if (policy.scenario.concurrency.releaseMode === 'http2-single-packet') {
     warnings.push(
-      'http2-single-packet multiplexes streams over one HTTP/2 connection; actual wire packing depends on TLS/OS socket buffering.',
+      'http2-single-packet multiplexes streams with final-byte cork/flush over one HTTP/2 session; server-side arrival still depends on TLS record and kernel socket buffering.',
     );
   }
 
-  for (let t = 0; t < policy.scenario.concurrency.trials; t += 1) {
-    if (options.signal?.aborted) {
-      break;
-    }
+  try {
+    for (let t = 0; t < policy.scenario.concurrency.trials; t += 1) {
+      if (options.signal?.aborted) {
+        break;
+      }
 
-    const trial = await runSingleTrial({
-      trialIndex: t,
-      policy,
-      authMap,
-      tlsOptions,
-      budget,
-      secretValues,
-      ...(options.signal ? { parentSignal: options.signal } : {}),
-    });
-    trials.push(trial);
+      const trial = await runSingleTrial({
+        trialIndex: t,
+        policy,
+        policyBaseDir,
+        authMap,
+        tlsOptions,
+        budget,
+        secretSet,
+        pinnedTarget,
+        keepAliveAgent,
+        ...(options.signal ? { parentSignal: options.signal } : {}),
+      });
+      trials.push(trial);
 
-    if (
-      t + 1 < policy.scenario.concurrency.trials &&
-      policy.scenario.concurrency.interTrialDelayMs > 0 &&
-      !options.signal?.aborted
-    ) {
-      await new Promise<void>((resolve) =>
-        setTimeout(resolve, policy.scenario.concurrency.interTrialDelayMs),
-      );
+      if (
+        t + 1 < policy.scenario.concurrency.trials &&
+        policy.scenario.concurrency.interTrialDelayMs > 0 &&
+        !options.signal?.aborted
+      ) {
+        await abortableDelay(policy.scenario.concurrency.interTrialDelayMs, options.signal);
+      }
     }
+  } finally {
+    keepAliveAgent.destroy();
   }
 
   const totalDurationMs = performance.now() - suiteStartMs;
-  const writesEnabled = allowWrites || policy.scenario.operation.readOnly === true;
 
   return buildRaceReport({
     policy,
-    writesEnabled,
+    writesEnabled: allowWrites,
     trials,
     totalHttpRequests: budget.getUsed(),
     totalDurationMs,

@@ -24,8 +24,15 @@ export async function executeRacePolicySuite(
   let totalHttpRequests = 0;
 
   for (const configPath of configPaths) {
+    if (options.signal?.aborted) {
+      break;
+    }
     const loaded = loadRacePolicyFile(configPath, options.env);
-    const report = await executeRaceSuite(loaded.policy, options);
+    const report = await executeRaceSuite(loaded.policy, {
+      ...options,
+      policyBaseDir: loaded.policyBaseDir,
+      initialSecretValues: loaded.secretValues,
+    });
     const passed = report.qualityGate.passed;
     if (passed) {
       passedScenarios += 1;

@@ -1,12 +1,12 @@
 import type { ComparisonReport, RaceReport, SuiteRaceReport } from '../domain/types.js';
-import { formatNullableMs } from './format-helpers.js';
+import { escapeMarkdownCell, formatNullableMs } from './format-helpers.js';
 
 export function formatRaceMarkdownReport(report: RaceReport): string {
   const badge = report.qualityGate.passed ? 'PASS' : 'FAIL';
   const lines: string[] = [
-    `# RaceGuard Report: \`${report.scenario.id}\` (${badge})`,
+    `# RaceGuard Report: \`${escapeMarkdownCell(report.scenario.id)}\` (${badge})`,
     '',
-    `- **Target:** \`${report.target.baseUrl}\` (\`${report.target.environment}\`)`,
+    `- **Target:** \`${escapeMarkdownCell(report.target.baseUrl)}\` (\`${report.target.environment}\`)`,
     `- **Concurrency:** \`${String(report.scenario.workers)}\` workers × \`${String(report.scenario.iterationsPerWorker)}\` iterations (\`${report.scenario.releaseMode}\`)`,
     `- **Trials:** \`${String(report.scenario.executedTrials)}/${String(report.scenario.configuredTrials)}\` (passed: \`${String(report.correctness.passedTrials)}\`, invariant violations: \`${String(report.correctness.invariantViolations)}\`, inconclusive: \`${String(report.correctness.inconclusiveTrials)}\`)`,
     `- **Operations:** accepted=\`${String(report.correctness.acceptedOperations)}\`, conflicts=\`${String(report.correctness.expectedConflicts)}\`, rejected=\`${String(report.correctness.rejectedOperations)}\`, serverErrors=\`${String(report.correctness.serverErrors)}\`, unknown=\`${String(report.correctness.unknownOutcomes)}\``,
@@ -20,7 +20,7 @@ export function formatRaceMarkdownReport(report: RaceReport): string {
 
   for (const check of report.qualityGate.checks) {
     lines.push(
-      `| ${check.rule} | ${check.passed ? 'PASS' : 'FAIL'} | ${String(check.actual)} | ${String(check.threshold)} |`,
+      `| ${escapeMarkdownCell(check.rule)} | ${check.passed ? 'PASS' : 'FAIL'} | ${String(check.actual)} | ${String(check.threshold)} |`,
     );
   }
 
@@ -38,7 +38,7 @@ export function formatRaceMarkdownReport(report: RaceReport): string {
     ).length;
     const errors = trial.operations.filter((o) => o.classification === 'SERVER_ERROR').length;
     lines.push(
-      `| ${trial.trialId} | ${trial.trialVerdict} | ${String(accepted)} | ${String(conflicts)} | ${String(errors)} | ${String(trial.clientStartSkewMs)} ms | ${trial.verdictReason ?? '-'} |`,
+      `| ${escapeMarkdownCell(trial.trialId)} | ${trial.trialVerdict} | ${String(accepted)} | ${String(conflicts)} | ${String(errors)} | ${String(trial.clientStartSkewMs)} ms | ${escapeMarkdownCell(trial.verdictReason ?? '-')} |`,
     );
   }
 
@@ -71,7 +71,7 @@ export function formatSuiteMarkdownReport(report: SuiteRaceReport): string {
     '| --- | --- | --- | --- | --- |',
     ...report.scenarios.map(
       (s) =>
-        `| ${s.scenarioId} | \`${s.configPath}\` | ${s.passed ? 'PASS' : 'FAIL'} | ${String(s.report.scenario.executedTrials)} | ${String(s.report.correctness.invariantViolations)} |`,
+        `| ${escapeMarkdownCell(s.scenarioId)} | \`${escapeMarkdownCell(s.configPath)}\` | ${s.passed ? 'PASS' : 'FAIL'} | ${String(s.report.scenario.executedTrials)} | ${String(s.report.correctness.invariantViolations)} |`,
     ),
   ];
   return `${lines.join('\n')}\n`;

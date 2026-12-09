@@ -4,17 +4,23 @@ import type {
   OperationRecord,
   StateSnapshotRecord,
 } from '../domain/types.js';
+import { formatSafeSummary } from '../security/redaction.js';
 import { evaluateAssertionRules, extractJsonPathValues } from './assertions.js';
 
 export interface InvariantEvaluationContext {
   operations: OperationRecord[];
   initialState?: StateSnapshotRecord;
+  initialStateHeaders?: Record<string, string>;
   initialStateJson: unknown;
   initialStateHasJson: boolean;
   finalState?: StateSnapshotRecord;
+  finalStateHeaders?: Record<string, string>;
   finalStateJson: unknown;
   finalStateHasJson: boolean;
   reconcileEffectCount: number | null;
+  runtimeVars?: Record<string, string>;
+  runtimeTypedVars?: Record<string, unknown>;
+  secretValues?: ReadonlyArray<string>;
 }
 
 function resolveNumericFromSource(
@@ -53,6 +59,7 @@ function evaluateSingleInvariant(
   ctx: InvariantEvaluationContext,
 ): InvariantCheckResult {
   const acceptedCount = getEffectiveAcceptedCount(ctx.operations);
+  const secrets = ctx.secretValues ?? [];
 
   switch (rule.type) {
     case 'max-successful-operations': {
@@ -214,10 +221,8 @@ function evaluateSingleInvariant(
 
       if (rule.source === 'acceptedResponses') {
         const key = rule.extractKey ?? 'id';
-        for (const op of ctx.operations) {
-          if (op.classification !== 'ACCEPTED') {
-            continue;
-          }
+        const acceptedOps = ctx.operations.filter((op) => op.classification === 'ACCEPTED');
+        for (const op of acceptedOps) {
           const raw = op.extracted[key];
           if (raw === undefined) {
             continue;
@@ -225,10 +230,21 @@ function evaluateSingleInvariant(
           observedCount += 1;
           const serialized = JSON.stringify(raw);
           if (seen.has(serialized)) {
-            duplicates.push(serialized);
+            duplicates.push(formatSafeSummary(serialized, true, secrets, 60));
           } else {
             seen.add(serialized);
           }
+        }
+        if (acceptedOps.length > 0 && observedCount === 0) {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: false,
+            inconclusive: true,
+            expected: `extracted "${key}" on accepted responses`,
+            actual: '0 extracted values',
+            message: `Cannot verify uniqueness: "${key}" was not extracted on any accepted response`,
+          };
         }
       } else {
         if (!ctx.finalStateHasJson || !rule.path) {
@@ -243,23 +259,28 @@ function evaluateSingleInvariant(
           };
         }
         const extracted = extractJsonPathValues(ctx.finalStateJson, rule.path);
-        const raw = extracted.values[0];
-        if (!extracted.found || !Array.isArray(raw)) {
+        if (!extracted.found || extracted.values.length === 0) {
           return {
             name: rule.name,
             type: rule.type,
             passed: false,
             inconclusive: true,
-            expected: 'array at path',
-            actual: 'non-array',
-            message: `Expected array at finalState path "${rule.path}"`,
+            expected: `values at "${rule.path}"`,
+            actual: 'not found',
+            message: `Path "${rule.path}" was not found in finalState`,
           };
         }
-        for (const item of raw) {
+
+        const itemsToCheck: unknown[] =
+          extracted.values.length === 1 && Array.isArray(extracted.values[0])
+            ? (extracted.values[0] as unknown[])
+            : extracted.values;
+
+        for (const item of itemsToCheck) {
           observedCount += 1;
           const serialized = JSON.stringify(item);
           if (seen.has(serialized)) {
-            duplicates.push(serialized);
+            duplicates.push(formatSafeSummary(serialized, true, secrets, 60));
           } else {
             seen.add(serialized);
           }
@@ -282,15 +303,45 @@ function evaluateSingleInvariant(
     case 'no-duplicate-logical-effect': {
       const maxEffects = rule.maximumEffects ?? 1;
       let observedEffects: number | null = ctx.reconcileEffectCount;
-      if (rule.path && ctx.finalStateHasJson) {
+      if (rule.path) {
+        if (!ctx.finalStateHasJson) {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: false,
+            inconclusive: true,
+            expected: `<= ${String(maxEffects)}`,
+            actual: 'unavailable',
+            message: `finalState JSON unavailable to read effect path "${rule.path}"`,
+          };
+        }
         const extracted = extractJsonPathValues(ctx.finalStateJson, rule.path);
         const val = extracted.values[0];
-        if (extracted.found) {
-          if (typeof val === 'number' && Number.isFinite(val)) {
-            observedEffects = val;
-          } else if (Array.isArray(val)) {
-            observedEffects = val.length;
-          }
+        if (!extracted.found) {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: false,
+            inconclusive: true,
+            expected: `<= ${String(maxEffects)}`,
+            actual: 'unavailable',
+            message: `Path "${rule.path}" missing in finalState for no-duplicate-logical-effect`,
+          };
+        }
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          observedEffects = val;
+        } else if (Array.isArray(val)) {
+          observedEffects = val.length;
+        } else {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: false,
+            inconclusive: true,
+            expected: `numeric or array at "${rule.path}"`,
+            actual: typeof val,
+            message: `Expected number or array at "${rule.path}", got ${typeof val}`,
+          };
         }
       }
 
@@ -323,20 +374,31 @@ function evaluateSingleInvariant(
           message: 'finalState JSON is unavailable for state-transition check',
         };
       }
-      if (rule.allowedFrom && ctx.initialStateHasJson) {
+      if (rule.allowedFrom) {
+        if (!ctx.initialStateHasJson) {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: false,
+            inconclusive: true,
+            expected: `initial state at "${rule.path}"`,
+            actual: 'unavailable',
+            message: 'initialState JSON is unavailable for allowedFrom transition check',
+          };
+        }
         const initialExt = extractJsonPathValues(ctx.initialStateJson, rule.path);
         const initialVal = initialExt.values[0];
-        const fromAllowed = rule.allowedFrom.some(
-          (v) => JSON.stringify(v) === JSON.stringify(initialVal),
-        );
-        if (!initialExt.found || !fromAllowed) {
+        const fromAllowed =
+          initialExt.found &&
+          rule.allowedFrom.some((v) => JSON.stringify(v) === JSON.stringify(initialVal));
+        if (!fromAllowed) {
           return {
             name: rule.name,
             type: rule.type,
             passed: false,
             expected: `initial in [${rule.allowedFrom.map((v) => JSON.stringify(v)).join(', ')}]`,
-            actual: JSON.stringify(initialVal),
-            message: `Initial state ${JSON.stringify(initialVal)} is not in allowedFrom`,
+            actual: formatSafeSummary(JSON.stringify(initialVal), true, secrets, 80),
+            message: `Initial state ${formatSafeSummary(JSON.stringify(initialVal), true, secrets, 80)} is not in allowedFrom`,
           };
         }
       }
@@ -346,31 +408,58 @@ function evaluateSingleInvariant(
       const toAllowed =
         finalExt.found &&
         rule.allowedTo.some((v) => JSON.stringify(v) === JSON.stringify(finalVal));
+      const safeFinal = formatSafeSummary(JSON.stringify(finalVal), true, secrets, 80);
       return {
         name: rule.name,
         type: rule.type,
         passed: toAllowed,
         expected: `in [${rule.allowedTo.map((v) => JSON.stringify(v)).join(', ')}]`,
-        actual: JSON.stringify(finalVal),
+        actual: safeFinal,
         message: toAllowed
-          ? `Final state ${JSON.stringify(finalVal)} is a valid transition target`
-          : `Invalid final state ${JSON.stringify(finalVal)} at "${rule.path}"`,
+          ? `Final state ${safeFinal} is a valid transition target`
+          : `Invalid final state ${safeFinal} at "${rule.path}"`,
       };
     }
 
     case 'idempotency-consistency': {
       const key = rule.extractKey ?? 'resultId';
+      const acceptedWithKey = ctx.operations.filter(
+        (op) => op.idempotencyKey !== undefined && op.classification === 'ACCEPTED',
+      );
+      if (acceptedWithKey.length === 0) {
+        return {
+          name: rule.name,
+          type: rule.type,
+          passed: false,
+          inconclusive: true,
+          expected: 'accepted operations carrying idempotencyKey',
+          actual: '0 matching operations',
+          message: 'No accepted operations carried an idempotencyKey to verify consistency',
+        };
+      }
+
+      const missingExtract = acceptedWithKey.some((op) => op.extracted[key] === undefined);
+      if (missingExtract) {
+        return {
+          name: rule.name,
+          type: rule.type,
+          passed: false,
+          inconclusive: true,
+          expected: `extracted "${key}" on every accepted idempotent operation`,
+          actual: `missing "${key}"`,
+          message: `Cannot verify idempotency consistency: "${key}" missing from extracted operation fields`,
+        };
+      }
+
       const byIdemKey = new Map<string, Set<string>>();
-      for (const op of ctx.operations) {
-        if (!op.idempotencyKey || op.classification !== 'ACCEPTED') {
-          continue;
-        }
-        const extractedVal = op.extracted[key];
-        const sig = JSON.stringify(extractedVal ?? op.httpStatus);
-        let bucket = byIdemKey.get(op.idempotencyKey);
+      for (const op of acceptedWithKey) {
+        const idemKey = op.idempotencyKey;
+        if (!idemKey) continue;
+        const sig = JSON.stringify(op.extracted[key]);
+        let bucket = byIdemKey.get(idemKey);
         if (!bucket) {
           bucket = new Set<string>();
-          byIdemKey.set(op.idempotencyKey, bucket);
+          byIdemKey.set(idemKey, bucket);
         }
         bucket.add(sig);
       }
@@ -378,7 +467,7 @@ function evaluateSingleInvariant(
       const inconsistentKeys: string[] = [];
       for (const [idemKey, variants] of byIdemKey.entries()) {
         if (variants.size > 1) {
-          inconsistentKeys.push(idemKey);
+          inconsistentKeys.push(formatSafeSummary(idemKey, true, secrets, 60));
         }
       }
 
@@ -400,6 +489,8 @@ function evaluateSingleInvariant(
     case 'json-assertion': {
       const source = rule.source ?? 'finalState';
       const stateSnap = source === 'initialState' ? ctx.initialState : ctx.finalState;
+      const headers =
+        source === 'initialState' ? (ctx.initialStateHeaders ?? {}) : (ctx.finalStateHeaders ?? {});
       const hasJson = source === 'initialState' ? ctx.initialStateHasJson : ctx.finalStateHasJson;
       const jsonRoot = source === 'initialState' ? ctx.initialStateJson : ctx.finalStateJson;
       if (!stateSnap?.executed || stateSnap.status === null) {
@@ -415,20 +506,23 @@ function evaluateSingleInvariant(
       }
       const res = evaluateAssertionRules([rule.assertion], {
         status: stateSnap.status,
-        headers: {},
+        headers,
         parsedJson: jsonRoot,
         hasValidJson: hasJson,
-        runtimeVars: {},
+        runtimeVars: ctx.runtimeVars ?? {},
+        ...(ctx.runtimeTypedVars ? { runtimeTypedVars: ctx.runtimeTypedVars } : {}),
       });
       return {
         name: rule.name,
         type: rule.type,
         passed: res.passed,
         expected: 'assertion satisfied',
-        actual: res.passed ? 'satisfied' : (res.failedDetail ?? 'mismatch'),
+        actual: res.passed
+          ? 'satisfied'
+          : formatSafeSummary(res.failedDetail ?? 'mismatch', true, secrets),
         message: res.passed
           ? `Assertion "${rule.name}" satisfied`
-          : (res.failedDetail ?? `Assertion "${rule.name}" failed`),
+          : formatSafeSummary(res.failedDetail ?? `Assertion "${rule.name}" failed`, true, secrets),
       };
     }
   }

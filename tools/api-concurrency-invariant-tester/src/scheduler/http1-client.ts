@@ -1,7 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
-import type { LookupFunction } from 'node:net';
-import { StringDecoder } from 'node:string_decoder';
+import net, { type LookupFunction } from 'node:net';
+import zlib from 'node:zlib';
 import { EXIT_CODES } from '../cli/exit-codes.js';
 import { RaceGuardError } from '../domain/errors.js';
 import type { AllowedEnvironment, HttpVerb, SafetyConfig, TlsConfig } from '../domain/types.js';
@@ -9,7 +9,9 @@ import { readBoundedTextFile, resolveContainedFilePath } from '../input/file-rea
 import {
   assertUrlSafetyPreFlight,
   verifyTargetAddressPreConnect,
+  type VerifiedTargetAddress,
 } from '../security/safety-guards.js';
+import type { RequestBudget } from './barrier.js';
 
 const DEFAULT_MAX_REDIRECTS = 5;
 
@@ -30,7 +32,12 @@ export interface PinnedHttpRequestOptions {
   environment: AllowedEnvironment;
   signal?: AbortSignal;
   tlsOptions?: LoadedTlsOptions;
+  pinnedAddress?: VerifiedTargetAddress | null;
+  agent?: http.Agent | https.Agent;
+  budget?: RequestBudget;
   redirectDepth?: number;
+  initialInvokedAtMs?: number;
+  deadlineMs?: number;
 }
 
 export interface HttpDispatchResult {
@@ -47,6 +54,69 @@ export interface HttpDispatchResult {
   transportError: string | null;
   invokedAtMs: number;
   completedAtMs: number;
+}
+
+export function createPinnedLookup(
+  pinned: VerifiedTargetAddress | null,
+): LookupFunction | undefined {
+  if (!pinned) {
+    return undefined;
+  }
+  return (_hostname, opts, cb) => {
+    if (opts.all) {
+      cb(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
+    cb(null, pinned.address, pinned.family);
+  };
+}
+
+export function getSniServername(hostname: string): string | undefined {
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  return net.isIP(bare) === 0 ? hostname : undefined;
+}
+
+export function decompressBoundedBody(
+  rawBody: Buffer,
+  contentEncoding: string | undefined,
+  maxBytes: number,
+  alreadyTruncated = false,
+): { text: string; bytesReceived: number; truncated: boolean } {
+  if (rawBody.byteLength === 0) {
+    return { text: '', bytesReceived: 0, truncated: alreadyTruncated };
+  }
+
+  const enc = (contentEncoding ?? '').toLowerCase().split(',')[0]?.trim() ?? '';
+  let decoded = rawBody;
+  let truncated = alreadyTruncated;
+
+  if (enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br') {
+    try {
+      const zlibOpts = { maxOutputLength: maxBytes + 1 };
+      if (enc === 'gzip' || enc === 'x-gzip') {
+        decoded = zlib.gunzipSync(rawBody, zlibOpts);
+      } else if (enc === 'deflate') {
+        decoded = zlib.inflateSync(rawBody, zlibOpts);
+      } else {
+        decoded = zlib.brotliDecompressSync(rawBody, zlibOpts);
+      }
+    } catch {
+      // Fallback: if maxOutputLength exceeded or truncated stream, return bounded prefix
+      decoded = rawBody.subarray(0, maxBytes);
+      truncated = true;
+    }
+  }
+
+  if (decoded.byteLength > maxBytes) {
+    decoded = decoded.subarray(0, maxBytes);
+    truncated = true;
+  }
+
+  return {
+    text: decoded.toString('utf8'),
+    bytesReceived: decoded.byteLength,
+    truncated,
+  };
 }
 
 export function loadTlsRequestOptions(
@@ -146,20 +216,34 @@ function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === 'content-length' || lower === 'content-type' || lower === 'transfer-encoding') {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 export async function dispatchPinnedHttpRequest(
   options: PinnedHttpRequestOptions,
 ): Promise<HttpDispatchResult> {
   const redirectDepth = options.redirectDepth ?? 0;
+  const initialInvokedAtMs = options.initialInvokedAtMs ?? performance.now();
+  const deadlineMs = options.deadlineMs ?? initialInvokedAtMs + options.timeoutMs;
+
   assertUrlSafetyPreFlight(options.url, options.safety, options.environment, 'http request');
-  const pinned = await verifyTargetAddressPreConnect(
-    options.url,
-    options.safety,
-    options.environment,
-  );
+  const pinned =
+    options.pinnedAddress !== undefined
+      ? options.pinnedAddress
+      : await verifyTargetAddressPreConnect(options.url, options.safety, options.environment);
 
   const parsedUrl = new URL(options.url);
   const isHttps = parsedUrl.protocol === 'https:';
-  const invokedAtMs = performance.now();
+  const remainingTimeoutMs = Math.max(1, Math.round(deadlineMs - performance.now()));
 
   if (options.signal?.aborted) {
     return {
@@ -174,23 +258,20 @@ export async function dispatchPinnedHttpRequest(
       cancelled: true,
       truncated: false,
       transportError: 'Request aborted before dispatch',
-      invokedAtMs,
+      invokedAtMs: initialInvokedAtMs,
       completedAtMs: performance.now(),
     };
   }
 
-  const lookupFn: LookupFunction | undefined = pinned
-    ? (_hostname, _opts, cb) => {
-        cb(null, pinned.address, pinned.family);
-      }
-    : undefined;
+  const lookupFn = createPinnedLookup(pinned);
+  const sniServername = isHttps ? getSniServername(parsedUrl.hostname) : undefined;
+  const invokedAtMs = redirectDepth === 0 ? performance.now() : initialInvokedAtMs;
 
   const rawResult = await new Promise<{
     status: number | null;
     headers: Record<string, string>;
     setCookies: string[];
-    bodyText: string;
-    bytesReceived: number;
+    bodyBuffer: Buffer;
     timedOut: boolean;
     cancelled: boolean;
     truncated: boolean;
@@ -206,8 +287,7 @@ export async function dispatchPinnedHttpRequest(
       status: number | null;
       headers: Record<string, string>;
       setCookies: string[];
-      bodyText: string;
-      bytesReceived: number;
+      bodyBuffer: Buffer;
       timedOut: boolean;
       cancelled: boolean;
       truncated: boolean;
@@ -224,11 +304,10 @@ export async function dispatchPinnedHttpRequest(
     };
 
     const requestHeaders: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !requestHeaders['content-length'] &&
-      !requestHeaders['Content-Length']
-    ) {
+    const hasContentLength = Object.keys(requestHeaders).some(
+      (k) => k.toLowerCase() === 'content-length',
+    );
+    if (options.body !== undefined && !hasContentLength) {
       requestHeaders['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
     }
 
@@ -239,6 +318,7 @@ export async function dispatchPinnedHttpRequest(
       path: `${parsedUrl.pathname}${parsedUrl.search}`,
       method: options.method,
       headers: requestHeaders,
+      ...(options.agent ? { agent: options.agent } : {}),
       ...(lookupFn ? { lookup: lookupFn } : {}),
     };
 
@@ -258,8 +338,7 @@ export async function dispatchPinnedHttpRequest(
           status,
           headers,
           setCookies,
-          bodyText: '',
-          bytesReceived: 0,
+          bodyBuffer: Buffer.alloc(0),
           timedOut: false,
           cancelled: false,
           truncated: false,
@@ -269,8 +348,7 @@ export async function dispatchPinnedHttpRequest(
         return;
       }
 
-      const decoder = new StringDecoder('utf8');
-      const chunks: string[] = [];
+      const chunks: Buffer[] = [];
       let bytesReceived = 0;
 
       res.on('data', (chunk: Buffer) => {
@@ -284,17 +362,15 @@ export async function dispatchPinnedHttpRequest(
             options.safety.maxResponseBytes - (bytesReceived - chunk.byteLength),
           );
           if (allowedBytes > 0) {
-            chunks.push(decoder.write(chunk.subarray(0, allowedBytes)));
+            chunks.push(chunk.subarray(0, allowedBytes));
           }
           truncated = true;
           res.destroy();
-          const bodyText = chunks.join('') + decoder.end();
           finish({
             status,
             headers,
             setCookies,
-            bodyText,
-            bytesReceived: options.safety.maxResponseBytes,
+            bodyBuffer: Buffer.concat(chunks),
             timedOut: false,
             cancelled: false,
             truncated: true,
@@ -302,17 +378,15 @@ export async function dispatchPinnedHttpRequest(
           });
           return;
         }
-        chunks.push(decoder.write(chunk));
+        chunks.push(chunk);
       });
 
       res.on('end', () => {
-        const bodyText = chunks.join('') + decoder.end();
         finish({
           status,
           headers,
           setCookies,
-          bodyText,
-          bytesReceived,
+          bodyBuffer: Buffer.concat(chunks),
           timedOut: false,
           cancelled: false,
           truncated,
@@ -326,8 +400,7 @@ export async function dispatchPinnedHttpRequest(
             status,
             headers,
             setCookies,
-            bodyText: chunks.join('') + decoder.end(),
-            bytesReceived,
+            bodyBuffer: Buffer.concat(chunks),
             timedOut,
             cancelled,
             truncated,
@@ -345,8 +418,7 @@ export async function dispatchPinnedHttpRequest(
           status,
           headers,
           setCookies,
-          bodyText: chunks.join('') + decoder.end(),
-          bytesReceived,
+          bodyBuffer: Buffer.concat(chunks),
           timedOut,
           cancelled,
           truncated,
@@ -359,7 +431,7 @@ export async function dispatchPinnedHttpRequest(
       ? https.request(
           {
             ...commonRequestOptions,
-            servername: parsedUrl.hostname,
+            ...(sniServername !== undefined ? { servername: sniServername } : {}),
             rejectUnauthorized: options.tlsOptions?.rejectUnauthorized ?? true,
             ...(options.tlsOptions?.ca ? { ca: options.tlsOptions.ca } : {}),
             ...(options.tlsOptions?.cert ? { cert: options.tlsOptions.cert } : {}),
@@ -372,7 +444,7 @@ export async function dispatchPinnedHttpRequest(
     const timer = setTimeout(() => {
       timedOut = true;
       req.destroy(new Error(`Request timed out after ${String(options.timeoutMs)}ms`));
-    }, options.timeoutMs);
+    }, remainingTimeoutMs);
 
     const onAbort = (): void => {
       cancelled = true;
@@ -388,8 +460,7 @@ export async function dispatchPinnedHttpRequest(
         status: null,
         headers: {},
         setCookies: [],
-        bodyText: '',
-        bytesReceived: 0,
+        bodyBuffer: Buffer.alloc(0),
         timedOut,
         cancelled,
         truncated: false,
@@ -427,8 +498,10 @@ export async function dispatchPinnedHttpRequest(
       };
     }
 
-    const nextUrl = new URL(rawResult.redirectLocation, parsedUrl).toString();
-    if (new URL(nextUrl).origin !== parsedUrl.origin) {
+    let nextParsed: URL;
+    try {
+      nextParsed = new URL(rawResult.redirectLocation, parsedUrl);
+    } catch {
       return {
         status: rawResult.status,
         headers: rawResult.headers,
@@ -440,38 +513,77 @@ export async function dispatchPinnedHttpRequest(
         timedOut: false,
         cancelled: false,
         truncated: false,
-        transportError: `Blocked cross-origin redirect to ${new URL(nextUrl).origin}`,
+        transportError: 'Invalid redirect Location URL received',
         invokedAtMs,
         completedAtMs: performance.now(),
       };
     }
 
-    const nextMethod: HttpVerb = rawResult.status === 303 ? 'GET' : options.method;
-    const nextBody = rawResult.status === 303 ? undefined : options.body;
+    if (nextParsed.origin !== parsedUrl.origin) {
+      return {
+        status: rawResult.status,
+        headers: rawResult.headers,
+        setCookies: rawResult.setCookies,
+        bodyText: '',
+        parsedJson: undefined,
+        hasValidJson: false,
+        bytesReceived: 0,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        transportError: `Blocked cross-origin redirect to ${nextParsed.origin}`,
+        invokedAtMs,
+        completedAtMs: performance.now(),
+      };
+    }
 
-    return dispatchPinnedHttpRequest({
-      ...options,
-      url: nextUrl,
+    if (options.budget) {
+      options.budget.consume(1);
+    }
+
+    const isSeeOther = rawResult.status === 303;
+    const nextMethod: HttpVerb = isSeeOther ? 'GET' : options.method;
+    const nextHeaders = isSeeOther ? stripBodyHeaders(options.headers ?? {}) : options.headers;
+
+    const nextOptions: PinnedHttpRequestOptions = {
+      url: nextParsed.toString(),
       method: nextMethod,
-      ...(nextBody !== undefined ? { body: nextBody } : {}),
+      timeoutMs: options.timeoutMs,
+      safety: options.safety,
+      environment: options.environment,
       redirectDepth: redirectDepth + 1,
-    });
+      initialInvokedAtMs: invokedAtMs,
+      deadlineMs,
+      ...(nextHeaders ? { headers: nextHeaders } : {}),
+      ...(!isSeeOther && options.body !== undefined ? { body: options.body } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.tlsOptions ? { tlsOptions: options.tlsOptions } : {}),
+      ...(options.budget ? { budget: options.budget } : {}),
+    };
+
+    return dispatchPinnedHttpRequest(nextOptions);
   }
 
   const completedAtMs = performance.now();
-  const { parsedJson, hasValidJson } = tryParseJsonBody(rawResult.bodyText);
+  const decoded = decompressBoundedBody(
+    rawResult.bodyBuffer,
+    rawResult.headers['content-encoding'],
+    options.safety.maxResponseBytes,
+    rawResult.truncated,
+  );
+  const { parsedJson, hasValidJson } = tryParseJsonBody(decoded.text);
 
   return {
     status: rawResult.status,
     headers: rawResult.headers,
     setCookies: rawResult.setCookies,
-    bodyText: rawResult.bodyText,
+    bodyText: decoded.text,
     parsedJson,
     hasValidJson,
-    bytesReceived: rawResult.bytesReceived,
+    bytesReceived: decoded.bytesReceived,
     timedOut: rawResult.timedOut,
     cancelled: rawResult.cancelled,
-    truncated: rawResult.truncated,
+    truncated: decoded.truncated,
     transportError: rawResult.transportError,
     invokedAtMs,
     completedAtMs,

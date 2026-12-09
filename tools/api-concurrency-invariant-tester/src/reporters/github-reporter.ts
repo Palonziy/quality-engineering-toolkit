@@ -1,24 +1,35 @@
 import type { RaceReport, SuiteRaceReport } from '../domain/types.js';
+import { escapeGitHubData, escapeGitHubProperty } from './format-helpers.js';
 
 export function formatRaceGitHubAnnotations(report: RaceReport): string {
   const lines: string[] = [];
+  const safeScenarioId = escapeGitHubProperty(report.scenario.id);
+
   for (const trial of report.trials) {
     if (trial.trialVerdict === 'invariant_violated') {
-      lines.push(
-        `::error title=RaceGuard Invariant Violation (${report.scenario.id})::${trial.trialId}: ${trial.verdictReason ?? 'Invariant violated'}`,
+      const title = escapeGitHubProperty(`RaceGuard Invariant Violation (${safeScenarioId})`);
+      const msg = escapeGitHubData(
+        `${trial.trialId}: ${trial.verdictReason ?? 'Invariant violated'}`,
       );
+      lines.push(`::error title=${title}::${msg}`);
     } else if (trial.trialVerdict !== 'passed') {
-      lines.push(
-        `::warning title=RaceGuard Trial ${trial.trialVerdict} (${report.scenario.id})::${trial.trialId}: ${trial.verdictReason ?? trial.trialVerdict}`,
+      const title = escapeGitHubProperty(
+        `RaceGuard Trial ${trial.trialVerdict} (${safeScenarioId})`,
       );
+      const msg = escapeGitHubData(
+        `${trial.trialId}: ${trial.verdictReason ?? trial.trialVerdict}`,
+      );
+      lines.push(`::warning title=${title}::${msg}`);
     }
   }
+
   if (!report.qualityGate.passed) {
     const failed = report.qualityGate.checks.filter((c) => !c.passed).map((c) => c.message);
-    lines.push(
-      `::error title=RaceGuard Quality Gate Failed (${report.scenario.id})::${failed.join('; ')}`,
-    );
+    const title = escapeGitHubProperty(`RaceGuard Quality Gate Failed (${safeScenarioId})`);
+    const msg = escapeGitHubData(failed.join('; '));
+    lines.push(`::error title=${title}::${msg}`);
   }
+
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 

@@ -11,21 +11,72 @@ export interface AssertionContext {
   runtimeTypedVars?: Record<string, unknown>;
 }
 
+function tokenizeJsonPath(rawPath: string): string[] {
+  const cleaned = rawPath.trim().replace(/^\$\.?/, '');
+  if (!cleaned) {
+    return [];
+  }
+
+  const segments: string[] = [];
+  let i = 0;
+  let current = '';
+
+  while (i < cleaned.length) {
+    const ch = cleaned[i];
+    if (ch === '.') {
+      if (current.length > 0) {
+        segments.push(current);
+        current = '';
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '[') {
+      if (current.length > 0) {
+        segments.push(current);
+        current = '';
+      }
+      const closeIdx = cleaned.indexOf(']', i + 1);
+      if (closeIdx === -1) {
+        current += cleaned.slice(i);
+        break;
+      }
+      const inside = cleaned.slice(i + 1, closeIdx).trim();
+      if (inside.length > 0) {
+        const unquoted =
+          (inside.startsWith("'") && inside.endsWith("'") && inside.length >= 2) ||
+          (inside.startsWith('"') && inside.endsWith('"') && inside.length >= 2)
+            ? inside.slice(1, -1)
+            : inside;
+        segments.push(unquoted);
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+
+    current += ch ?? '';
+    i += 1;
+  }
+
+  if (current.length > 0) {
+    segments.push(current);
+  }
+  return segments;
+}
+
 export function extractJsonPathValues(
   root: unknown,
   rawPath: string,
 ): { found: boolean; values: unknown[] } {
-  const cleaned = rawPath.trim().replace(/^\$\.?/, '');
-  if (!cleaned) {
+  const segments = tokenizeJsonPath(rawPath);
+  if (segments.length === 0) {
     return { found: root !== undefined, values: [root] };
   }
 
-  const normalized = cleaned.replace(/\[([^\]]+)\]/g, '.$1');
-  const segments = normalized.split('.').filter(Boolean);
   let currentValues: unknown[] = [root];
 
-  for (const rawSeg of segments) {
-    const seg = rawSeg.replace(/^['"]|['"]$/g, '');
+  for (const seg of segments) {
     const nextValues: unknown[] = [];
     const isIndex = /^\d+$/.test(seg);
     const isWildcard = seg === '*';

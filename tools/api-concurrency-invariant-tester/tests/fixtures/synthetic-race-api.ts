@@ -1,6 +1,7 @@
 import http from 'node:http';
 import http2 from 'node:http2';
 import type { AddressInfo } from 'node:net';
+import zlib from 'node:zlib';
 
 export interface SyntheticRaceMode {
   inventoryBuggy?: boolean;
@@ -15,6 +16,14 @@ export interface SyntheticRaceMode {
 export interface SyntheticRaceServerHandle {
   http1BaseUrl: string;
   http2BaseUrl: string;
+  http1LocalhostUrl: string;
+  http2LocalhostUrl: string;
+  recordedRequests: Array<{
+    method: string;
+    path: string;
+    headers: Record<string, string | string[] | undefined>;
+    body: string;
+  }>;
   setMode: (mode: Partial<SyntheticRaceMode>) => void;
   resetState: () => void;
   close: () => Promise<void>;
@@ -30,6 +39,8 @@ interface ServerState {
   resourceValue: string;
   resourceUpdatesCount: number;
   slowAppliedCount: number;
+  cleanupCalls: number;
+  oauthCalls: number;
 }
 
 function createInitialState(): ServerState {
@@ -43,6 +54,8 @@ function createInitialState(): ServerState {
     resourceValue: 'init',
     resourceUpdatesCount: 0,
     slowAppliedCount: 0,
+    cleanupCalls: 0,
+    oauthCalls: 0,
   };
 }
 
@@ -52,8 +65,8 @@ export async function startSyntheticRaceServer(
   let mode: SyntheticRaceMode = { ...initialMode };
   let state = createInitialState();
   let orderCounter = 0;
+  const recordedRequests: SyntheticRaceServerHandle['recordedRequests'] = [];
 
-  // Deterministic barrier to make TOCTOU races reproducible in CI without flakiness
   let raceWaiters: Array<() => void> = [];
   const waitAtRaceWindow = async (): Promise<void> => {
     const threshold = mode.deterministicRaceBarrierCount ?? 0;
@@ -85,9 +98,15 @@ export async function startSyntheticRaceServer(
     urlPath: string,
     headers: Record<string, string | string[] | undefined>,
     rawBody: string,
-  ): Promise<{ status: number; body: unknown }> => {
+  ): Promise<{
+    status: number;
+    body: unknown;
+    extraHeaders?: Record<string, string>;
+    gzip?: boolean;
+  }> => {
     const parsedUrl = new URL(urlPath, 'http://127.0.0.1');
     const pathname = parsedUrl.pathname;
+    recordedRequests.push({ method, path: pathname, headers, body: rawBody });
 
     let bodyJson: Record<string, unknown> = {};
     if (rawBody.trim().length > 0) {
@@ -103,6 +122,73 @@ export async function startSyntheticRaceServer(
       orderCounter = 0;
       raceWaiters = [];
       return { status: 200, body: { reset: true } };
+    }
+
+    if (method === 'DELETE' && pathname === '/api/cleanup') {
+      state.cleanupCalls += 1;
+      return { status: 204, body: {} };
+    }
+
+    if (method === 'GET' && pathname === '/api/cleanup/status') {
+      return { status: 200, body: { cleanupCalls: state.cleanupCalls } };
+    }
+
+    if (method === 'POST' && pathname === '/api/oauth/token') {
+      state.oauthCalls += 1;
+      return {
+        status: 200,
+        body: {
+          access_token: `tok-oauth-${String(state.oauthCalls)}`,
+          token_type: 'Bearer',
+          expires_in: 1,
+        },
+      };
+    }
+
+    if (method === 'POST' && pathname === '/api/login') {
+      return {
+        status: 200,
+        body: { token: 'login-jwt-token-xyz' },
+        extraHeaders: { 'Set-Cookie': 'sid=sess123; HttpOnly; Path=/' },
+      };
+    }
+
+    if (method === 'GET' && pathname === '/api/auth-echo') {
+      return {
+        status: 200,
+        body: {
+          authorization: headers['authorization'] ?? null,
+          cookie: headers['cookie'] ?? null,
+          apiKey: headers['x-api-key'] ?? null,
+        },
+      };
+    }
+
+    if (method === 'POST' && pathname === '/api/redirect-303') {
+      return {
+        status: 303,
+        body: { redirected: true },
+        extraHeaders: { Location: '/api/redirect-target' },
+      };
+    }
+
+    if (pathname === '/api/redirect-target') {
+      return {
+        status: 200,
+        body: {
+          method,
+          hadBody: rawBody.length > 0,
+          hadContentType: headers['content-type'] !== undefined,
+        },
+      };
+    }
+
+    if (method === 'GET' && pathname === '/api/gzip') {
+      return {
+        status: 200,
+        gzip: true,
+        body: { compressed: true, count: 42 },
+      };
     }
 
     if (method === 'GET' && pathname.startsWith('/api/inventory/')) {
@@ -217,41 +303,6 @@ export async function startSyntheticRaceServer(
       return { status: 200, body: { balance: state.walletBalance } };
     }
 
-    if (method === 'GET' && pathname === '/api/resource') {
-      return {
-        status: 200,
-        body: {
-          version: state.resourceVersion,
-          value: state.resourceValue,
-          updatesCount: state.resourceUpdatesCount,
-        },
-      };
-    }
-
-    if (method === 'PUT' && pathname === '/api/resource') {
-      const ifMatchHeader = headers['if-match'];
-      const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-      if (!mode.lostUpdateBuggy && ifMatch && Number(ifMatch) !== state.resourceVersion) {
-        return { status: 409, body: { error: 'Version conflict' } };
-      }
-      if (mode.lostUpdateBuggy) {
-        const readVersion = state.resourceVersion;
-        await waitAtRaceWindow();
-        state.resourceVersion = readVersion + 1;
-        state.resourceUpdatesCount += 1;
-        return {
-          status: 200,
-          body: { version: state.resourceVersion, updatesCount: state.resourceUpdatesCount },
-        };
-      }
-      state.resourceVersion += 1;
-      state.resourceUpdatesCount += 1;
-      return {
-        status: 200,
-        body: { version: state.resourceVersion, updatesCount: state.resourceUpdatesCount },
-      };
-    }
-
     if (method === 'POST' && pathname === '/api/slow-commit') {
       const delay = mode.slowCommitDelayMs ?? 120;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
@@ -273,12 +324,31 @@ export async function startSyntheticRaceServer(
       const rawBody = Buffer.concat(chunks).toString('utf8');
       void handleRequest(req.method ?? 'GET', req.url ?? '/', req.headers, rawBody).then(
         (result) => {
+          if (req.url === '/api/chunked') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.write('{"chunked":');
+            res.end('true}');
+            return;
+          }
+          if (result.gzip) {
+            const gz = zlib.gzipSync(Buffer.from(JSON.stringify(result.body), 'utf8'));
+            res.writeHead(result.status, {
+              'Content-Type': 'application/json',
+              'Content-Encoding': 'gzip',
+              'Content-Length': String(gz.byteLength),
+            });
+            res.end(gz);
+            return;
+          }
           const payload = JSON.stringify(result.body);
           res.writeHead(result.status, {
             'Content-Type': 'application/json',
-            'Content-Length': String(Buffer.byteLength(payload)),
+            ...(result.status !== 204
+              ? { 'Content-Length': String(Buffer.byteLength(payload)) }
+              : {}),
+            ...(result.extraHeaders ?? {}),
           });
-          res.end(payload);
+          res.end(result.status === 204 ? undefined : payload);
         },
       );
     });
@@ -313,6 +383,9 @@ export async function startSyntheticRaceServer(
   return {
     http1BaseUrl: `http://127.0.0.1:${String(addr1.port)}`,
     http2BaseUrl: `http://127.0.0.1:${String(addr2.port)}`,
+    http1LocalhostUrl: `http://localhost:${String(addr1.port)}`,
+    http2LocalhostUrl: `http://localhost:${String(addr2.port)}`,
+    recordedRequests,
     setMode: (next) => {
       mode = { ...mode, ...next };
     },
@@ -320,6 +393,7 @@ export async function startSyntheticRaceServer(
       state = createInitialState();
       orderCounter = 0;
       raceWaiters = [];
+      recordedRequests.length = 0;
     },
     close: async () => {
       await Promise.all([

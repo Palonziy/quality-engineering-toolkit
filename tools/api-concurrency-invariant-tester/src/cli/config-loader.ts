@@ -1,13 +1,25 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { z } from 'zod';
+import { InputFileError } from '../domain/errors.js';
 import type { AllowedEnvironment, ReleaseMode } from '../domain/types.js';
 import { readBoundedTextFile } from '../input/file-reader.js';
 
 export interface CliDefaultsConfig {
-  environment?: AllowedEnvironment;
-  releaseMode?: ReleaseMode;
-  format?: 'terminal' | 'json' | 'markdown' | 'html' | 'github';
+  environment?: AllowedEnvironment | undefined;
+  releaseMode?: ReleaseMode | undefined;
+  format?: 'terminal' | 'json' | 'markdown' | 'html' | 'github' | undefined;
 }
+
+const CliDefaultsSchema = z
+  .object({
+    environment: z
+      .enum(['local', 'dev', 'development', 'test', 'ci', 'staging', 'sandbox'])
+      .optional(),
+    releaseMode: z.enum(['barrier', 'http2-single-packet', 'http1-last-byte']).optional(),
+    format: z.enum(['terminal', 'json', 'markdown', 'html', 'github']).optional(),
+  })
+  .strict();
 
 const CONFIG_FILENAMES = ['.raceguardrc.json', 'raceguard.config.json'];
 
@@ -19,15 +31,23 @@ export async function loadCliDefaults(cwd: string = process.cwd()): Promise<CliD
     } catch {
       continue;
     }
+
+    const loaded = readBoundedTextFile(candidate, 'CLI config', 64 * 1024);
+    let rawParsed: unknown;
     try {
-      const loaded = readBoundedTextFile(candidate, 'CLI config', 64 * 1024);
-      const parsed = JSON.parse(loaded.content) as unknown;
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-      return {};
+      rawParsed = JSON.parse(loaded.content);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid JSON';
+      throw new InputFileError(`Malformed CLI config "${filename}": ${msg}`);
     }
+
+    const result = CliDefaultsSchema.safeParse(rawParsed);
+    if (!result.success) {
+      const first = result.error.issues[0];
+      const msg = first ? `${first.path.join('.') || 'root'}: ${first.message}` : 'invalid schema';
+      throw new InputFileError(`Invalid CLI config "${filename}" (${msg}).`);
+    }
+    return result.data;
   }
   return {};
 }

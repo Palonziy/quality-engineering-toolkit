@@ -122,7 +122,7 @@ export function writeOutputFile(
   );
 
   try {
-    fs.writeFileSync(tempPath, content, 'utf8');
+    fs.writeFileSync(tempPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     fs.renameSync(tempPath, resolvedOutput);
     return resolvedOutput;
   } catch (err) {

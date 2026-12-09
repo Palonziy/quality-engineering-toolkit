@@ -166,13 +166,20 @@ export type RawAssertionRule = z.infer<typeof AssertionRuleSchema>;
 const HttpRequestSpecShape = {
   method: HttpVerbSchema.default('GET'),
   path: NonSecretStringSchema,
-  timeoutMs: z.number().int().min(50).max(60000).default(5000),
+  timeoutMs: z.number().int().min(50).max(60000).optional(),
   auth: z.string().min(1).optional(),
   headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
   query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
   body: z.unknown().optional(),
   bodyFile: z.string().min(1).optional(),
 };
+
+const PollSchema = z
+  .object({
+    intervalMs: z.number().int().min(10).max(10000).default(100),
+    timeoutMs: z.number().int().min(50).max(60000).default(5000),
+  })
+  .strict();
 
 const SetupStepSchema = z
   .object({
@@ -201,16 +208,25 @@ const StateCheckSchema = z
       }),
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
     settleDelayMs: z.number().int().min(0).max(30000).optional(),
+    poll: PollSchema.optional(),
     extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
     assertions: z.array(AssertionRuleSchema).default([]),
   })
   .strict();
+
+const WorkerDataValueSchema = z.union([z.string(), z.number(), z.boolean()]);
 
 const ConcurrentOperationSchema = z
   .object({
     ...HttpRequestSpecShape,
     method: HttpVerbSchema.default('POST'),
     readOnly: z.boolean().optional(),
+    authPool: z.array(z.string().min(1)).min(1).max(100).optional(),
+    workerData: z
+      .array(z.record(EnvVarNameSchema, WorkerDataValueSchema))
+      .min(1)
+      .max(100)
+      .optional(),
     expectedSuccessStatuses: z
       .array(z.number().int().min(100).max(599))
       .min(1)
@@ -236,12 +252,21 @@ const ConcurrentOperationSchema = z
     if (o.body !== undefined && o.bodyFile !== undefined) {
       ctx.addIssue({ code: 'custom', message: 'Specify either body or bodyFile, not both.' });
     }
+    if (o.idempotency?.mode === 'same-key-different-payload' && !o.idempotency.mutateField) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['idempotency', 'mutateField'],
+        message: 'idempotency.mutateField is required when mode is "same-key-different-payload".',
+      });
+    }
   });
 
 const ReconcileSchema = z
   .object({
     request: z.object(HttpRequestSpecShape).strict(),
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
+    settleDelayMs: z.number().int().min(0).max(30000).optional(),
+    poll: PollSchema.optional(),
     effectCountPath: z.string().min(1).optional(),
     expectSingleEffect: z.boolean().optional(),
   })

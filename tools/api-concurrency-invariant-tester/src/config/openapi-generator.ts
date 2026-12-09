@@ -9,8 +9,29 @@ interface OpenApiSpec {
 
 const MUTATION_METHODS: HttpVerb[] = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
+function sanitizeParamName(rawName: string): string {
+  const cleaned = rawName.replace(/[^A-Za-z0-9_]/g, '_');
+  if (/^[A-Za-z_]/.test(cleaned)) {
+    return cleaned;
+  }
+  return `_${cleaned}`;
+}
+
 function normalizePathParams(rawPath: string): string {
-  return rawPath.replace(/\{([A-Za-z0-9_.-]+)\}/g, '${$1}');
+  return rawPath.replace(/\{([^}]+)\}/g, (_full, name: string) => {
+    return `\${${sanitizeParamName(name)}}`;
+  });
+}
+
+function findMatchingGetPath(mutationPath: string, getPaths: string[]): string | null {
+  if (getPaths.length === 0) return null;
+  const mutPrefix = mutationPath.split('/').slice(0, 3).join('/');
+  for (const gp of getPaths) {
+    if (gp === mutationPath || gp.startsWith(mutPrefix)) {
+      return gp;
+    }
+  }
+  return getPaths[0] ?? null;
 }
 
 export function generateRacePolicyYamlFromOpenApi(
@@ -22,7 +43,7 @@ export function generateRacePolicyYamlFromOpenApi(
 ): string {
   let parsed: unknown;
   try {
-    parsed = YAML.parse(openApiContent);
+    parsed = YAML.parse(openApiContent, { maxAliasCount: 250 });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Invalid OpenAPI document';
     throw new InputFileError(`Failed to parse OpenAPI specification: ${message}`);
@@ -44,8 +65,8 @@ export function generateRacePolicyYamlFromOpenApi(
   }
 
   const paths = spec.paths ?? {};
+  const getPaths: string[] = [];
   let selectedMutation: { path: string; method: HttpVerb; operationId?: string } | null = null;
-  let selectedGetPath: string | null = null;
 
   for (const [rawPath, methodsObj] of Object.entries(paths)) {
     if (!methodsObj || typeof methodsObj !== 'object') {
@@ -53,8 +74,8 @@ export function generateRacePolicyYamlFromOpenApi(
     }
     for (const [methodKey, opVal] of Object.entries(methodsObj)) {
       const upper = methodKey.toUpperCase() as HttpVerb;
-      if (upper === 'GET' && !selectedGetPath) {
-        selectedGetPath = normalizePathParams(rawPath);
+      if (upper === 'GET') {
+        getPaths.push(normalizePathParams(rawPath));
       }
       if (MUTATION_METHODS.includes(upper) && !selectedMutation) {
         const opObj = opVal && typeof opVal === 'object' ? (opVal as Record<string, unknown>) : {};
@@ -77,6 +98,7 @@ export function generateRacePolicyYamlFromOpenApi(
     };
   }
 
+  const matchedGetPath = findMatchingGetPath(selectedMutation.path, getPaths);
   const scenarioId = (selectedMutation.operationId ?? 'openapi-concurrency-check')
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-');
@@ -106,12 +128,12 @@ export function generateRacePolicyYamlFromOpenApi(
         synchronizedStart: true,
         trials: 3,
       },
-      ...(selectedGetPath
+      ...(matchedGetPath
         ? {
             initialState: {
               request: {
                 method: 'GET',
-                path: selectedGetPath,
+                path: matchedGetPath,
               },
               expectedStatus: [200],
               assertions: [],
@@ -128,12 +150,12 @@ export function generateRacePolicyYamlFromOpenApi(
         expectedSuccessStatuses: [200, 201],
         expectedConflictStatuses: [409, 422],
       },
-      ...(selectedGetPath
+      ...(matchedGetPath
         ? {
             finalState: {
               request: {
                 method: 'GET',
-                path: selectedGetPath,
+                path: matchedGetPath,
               },
               expectedStatus: [200],
               assertions: [],

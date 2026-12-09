@@ -101,10 +101,16 @@ export interface AssertionRule {
   };
 }
 
+export interface PollConfig {
+  intervalMs: number;
+  timeoutMs: number;
+}
+
 export interface StateCheckConfig {
   request: HttpRequestSpec;
   expectedStatus: number[];
   settleDelayMs?: number;
+  poll?: PollConfig;
   extract?: Record<string, string>;
   assertions: AssertionRule[];
 }
@@ -121,6 +127,8 @@ export interface IdempotencyConfig {
 
 export interface ConcurrentOperationConfig extends HttpRequestSpec {
   readOnly?: boolean;
+  authPool?: string[];
+  workerData?: Array<Record<string, string | number | boolean>>;
   expectedSuccessStatuses: number[];
   expectedConflictStatuses: number[];
   idempotency?: IdempotencyConfig;
@@ -130,6 +138,8 @@ export interface ConcurrentOperationConfig extends HttpRequestSpec {
 export interface ReconcileConfig {
   request: HttpRequestSpec;
   expectedStatus: number[];
+  settleDelayMs?: number;
+  poll?: PollConfig;
   effectCountPath?: string;
   expectSingleEffect?: boolean;
 }

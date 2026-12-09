@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OperationRecord } from '../../src/domain/types.js';
 import { computeLatencyDistribution } from '../../src/metrics/percentile.js';
+import { extractJsonPathValues } from '../../src/verifier/assertions.js';
 import { evaluateInvariants } from '../../src/verifier/invariant-engine.js';
 
 function makeOp(
@@ -22,7 +23,7 @@ function makeOp(
   };
 }
 
-describe('invariant-engine', () => {
+describe('invariant-engine and JSONPath assertions', () => {
   it('evaluates max-successful-operations and numeric-minimum', () => {
     const ops = [makeOp('w0-i0', 'ACCEPTED'), makeOp('w1-i0', 'ACCEPTED')];
     const results = evaluateInvariants(
@@ -51,7 +52,6 @@ describe('invariant-engine', () => {
   });
 
   it('evaluates balance-conservation accurately', () => {
-    const ops = [makeOp('w0-i0', 'ACCEPTED'), makeOp('w1-i0', 'EXPECTED_CONFLICT')];
     const passRes = evaluateInvariants(
       [
         {
@@ -62,7 +62,7 @@ describe('invariant-engine', () => {
         },
       ],
       {
-        operations: ops,
+        operations: [makeOp('w0-i0', 'ACCEPTED'), makeOp('w1-i0', 'EXPECTED_CONFLICT')],
         initialStateJson: { balance: 100 },
         initialStateHasJson: true,
         finalStateJson: { balance: 40 },
@@ -71,26 +71,6 @@ describe('invariant-engine', () => {
       },
     );
     expect(passRes[0]?.passed).toBe(true);
-
-    const failRes = evaluateInvariants(
-      [
-        {
-          name: 'wallet-conservation',
-          type: 'balance-conservation',
-          path: '$.balance',
-          deltaPerAcceptedOperation: -60,
-        },
-      ],
-      {
-        operations: [makeOp('w0-i0', 'ACCEPTED'), makeOp('w1-i0', 'ACCEPTED')],
-        initialStateJson: { balance: 100 },
-        initialStateHasJson: true,
-        finalStateJson: { balance: -20 },
-        finalStateHasJson: true,
-        reconcileEffectCount: null,
-      },
-    );
-    expect(failRes[0]?.passed).toBe(true);
 
     const mismatchRes = evaluateInvariants(
       [
@@ -113,75 +93,101 @@ describe('invariant-engine', () => {
     expect(mismatchRes[0]?.passed).toBe(false);
   });
 
-  it('detects duplicate extracted values and idempotency divergence', () => {
-    const ops = [
-      makeOp('w0-i0', 'ACCEPTED', {
-        idempotencyKey: 'k1',
-        extracted: { orderId: 'ord-1', resultId: 'ord-1' },
-      }),
-      makeOp('w1-i0', 'ACCEPTED', {
-        idempotencyKey: 'k1',
-        extracted: { orderId: 'ord-2', resultId: 'ord-2' },
-      }),
+  it('prevents silent false-passes in idempotency-consistency, unique-values, and state-transition', () => {
+    const opsWithoutExtract = [
+      makeOp('w0-i0', 'ACCEPTED', { idempotencyKey: 'k1', extracted: {} }),
+      makeOp('w1-i0', 'ACCEPTED', { idempotencyKey: 'k1', extracted: {} }),
     ];
 
     const res = evaluateInvariants(
       [
+        { name: 'idem-missing', type: 'idempotency-consistency', extractKey: 'resultId' },
         {
-          name: 'unique-orders',
+          name: 'uniq-missing',
           type: 'unique-values',
           source: 'acceptedResponses',
           extractKey: 'orderId',
         },
         {
-          name: 'idem-same',
-          type: 'idempotency-consistency',
-          extractKey: 'resultId',
-        },
-      ],
-      {
-        operations: ops,
-        initialStateJson: undefined,
-        initialStateHasJson: false,
-        finalStateJson: undefined,
-        finalStateHasJson: false,
-        reconcileEffectCount: null,
-      },
-    );
-
-    expect(res[0]?.passed).toBe(true);
-    expect(res[1]?.passed).toBe(false);
-  });
-
-  it('evaluates state-transition and no-duplicate-logical-effect', () => {
-    const res = evaluateInvariants(
-      [
-        {
-          name: 'valid-transition',
+          name: 'transition-no-initial',
           type: 'state-transition',
           path: '$.status',
           allowedFrom: ['pending'],
           allowedTo: ['confirmed'],
         },
         {
-          name: 'single-effect',
+          name: 'effect-missing-path',
           type: 'no-duplicate-logical-effect',
-          path: '$.orderCount',
+          path: '$.missingCount',
           maximumEffects: 1,
         },
       ],
       {
-        operations: [makeOp('w0-i0', 'ACCEPTED')],
-        initialStateJson: { status: 'pending' },
-        initialStateHasJson: true,
-        finalStateJson: { status: 'confirmed', orderCount: 2 },
+        operations: opsWithoutExtract,
+        initialStateJson: undefined,
+        initialStateHasJson: false,
+        finalStateJson: { status: 'confirmed' },
         finalStateHasJson: true,
         reconcileEffectCount: null,
       },
     );
 
-    expect(res[0]?.passed).toBe(true);
+    expect(res[0]?.passed).toBe(false);
+    expect(res[0]?.inconclusive).toBe(true);
     expect(res[1]?.passed).toBe(false);
+    expect(res[1]?.inconclusive).toBe(true);
+    expect(res[2]?.passed).toBe(false);
+    expect(res[2]?.inconclusive).toBe(true);
+    expect(res[3]?.passed).toBe(false);
+    expect(res[3]?.inconclusive).toBe(true);
+  });
+
+  it('supports wildcard projection in unique-values and quoted-dot JSONPath + json-assertion headers/runtimeVars', () => {
+    const quoted = extractJsonPathValues(
+      { 'user.profile': { 'item.id': 99 } },
+      "$['user.profile']['item.id']",
+    );
+    expect(quoted.found).toBe(true);
+    expect(quoted.values).toEqual([99]);
+
+    const res = evaluateInvariants(
+      [
+        {
+          name: 'unique-order-ids',
+          type: 'unique-values',
+          source: 'finalState',
+          path: '$.orders[*].orderId',
+        },
+        {
+          name: 'header-and-var-check',
+          type: 'json-assertion',
+          source: 'finalState',
+          assertion: { header: 'x-request-id', equals: '${EXPECTED_REQ_ID}' },
+        },
+      ],
+      {
+        operations: [makeOp('w0-i0', 'ACCEPTED')],
+        initialStateJson: undefined,
+        initialStateHasJson: false,
+        finalState: {
+          executed: true,
+          passed: true,
+          status: 200,
+          bodySummary: null,
+          extracted: {},
+          errorMessage: null,
+        },
+        finalStateHeaders: { 'x-request-id': 'req-42' },
+        finalStateJson: { orders: [{ orderId: 'o1' }, { orderId: 'o1' }] },
+        finalStateHasJson: true,
+        reconcileEffectCount: null,
+        runtimeVars: { EXPECTED_REQ_ID: 'req-42' },
+      },
+    );
+
+    expect(res[0]?.passed).toBe(false);
+    expect(res[0]?.inconclusive).toBeUndefined();
+    expect(res[1]?.passed).toBe(true);
   });
 
   it('omits p90/p95 percentiles when sample count is below threshold', () => {

@@ -1,5 +1,7 @@
-import { EXIT_CODES } from '../cli/exit-codes.js';
+import type http from 'node:http';
+import type https from 'node:https';
 import type { ResolvedAuthMaterial } from '../auth/auth-provider.js';
+import { EXIT_CODES } from '../cli/exit-codes.js';
 import { interpolateTemplateString, interpolateTemplateValue } from '../config/template-vars.js';
 import { RaceGuardError } from '../domain/errors.js';
 import type {
@@ -11,9 +13,9 @@ import type {
   StateSnapshotRecord,
 } from '../domain/types.js';
 import {
+  DEFAULT_BODY_MAX_BYTES,
   readBoundedTextFile,
   resolveContainedFilePath,
-  DEFAULT_BODY_MAX_BYTES,
 } from '../input/file-reader.js';
 import type { RequestBudget } from '../scheduler/barrier.js';
 import {
@@ -27,12 +29,35 @@ import { evaluateAssertionRules, extractSelectorTypedValue } from './assertions.
 
 export interface ExecutedRequestContext {
   policy: RacePolicyDocument;
+  policyBaseDir: string;
   authMap: Map<string, ResolvedAuthMaterial>;
   templateVars: Record<string, string>;
+  runtimeTypedVars: Record<string, unknown>;
   tlsOptions: LoadedTlsOptions;
   budget: RequestBudget;
-  secretValues: string[];
+  secretSet: Set<string>;
+  agent?: http.Agent | https.Agent;
   signal?: AbortSignal;
+}
+
+export async function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) {
+    return !signal?.aborted;
+  }
+  if (signal?.aborted) {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export async function resolveHttpSpecMaterial(
@@ -40,6 +65,7 @@ export async function resolveHttpSpecMaterial(
   ctx: ExecutedRequestContext,
   overrideBody?: unknown,
   overrideHeaders?: Record<string, string>,
+  overrideAuthName?: string,
 ): Promise<{
   url: string;
   headers: Record<string, string>;
@@ -61,13 +87,17 @@ export async function resolveHttpSpecMaterial(
     }
   }
 
-  if (spec.auth && spec.auth !== 'none') {
-    const authMaterial = ctx.authMap.get(spec.auth);
+  const effectiveAuth = overrideAuthName ?? spec.auth;
+  if (effectiveAuth && effectiveAuth !== 'none') {
+    const authMaterial = ctx.authMap.get(effectiveAuth);
     if (!authMaterial) {
-      throw new RaceGuardError(`Unknown auth profile "${spec.auth}"`, EXIT_CODES.INPUT_ERROR);
+      throw new RaceGuardError(`Unknown auth profile "${effectiveAuth}"`, EXIT_CODES.INPUT_ERROR);
     }
     if (authMaterial.refreshIfExpired) {
       await authMaterial.refreshIfExpired();
+    }
+    for (const s of authMaterial.secretValues) {
+      ctx.secretSet.add(s);
     }
     for (const [k, v] of Object.entries(authMaterial.headers)) {
       headers[k] = v;
@@ -90,17 +120,23 @@ export async function resolveHttpSpecMaterial(
     if (typeof effectiveBody === 'string') {
       bodyText = interpolateTemplateString(effectiveBody, ctx.templateVars);
     } else {
-      const interpolated = interpolateTemplateValue(effectiveBody, ctx.templateVars);
+      const interpolated = interpolateTemplateValue(
+        effectiveBody,
+        ctx.templateVars,
+        ctx.runtimeTypedVars,
+      );
       bodyText = JSON.stringify(interpolated);
-      if (!headers['Content-Type'] && !headers['content-type']) {
+      const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+      if (!hasContentType) {
         headers['Content-Type'] = 'application/json';
       }
     }
   } else if (spec.bodyFile) {
-    const resolvedFile = resolveContainedFilePath(spec.bodyFile, process.cwd(), 'bodyFile');
+    const resolvedFile = resolveContainedFilePath(spec.bodyFile, ctx.policyBaseDir, 'bodyFile');
     const rawFile = readBoundedTextFile(resolvedFile, 'bodyFile', DEFAULT_BODY_MAX_BYTES).content;
     bodyText = interpolateTemplateString(rawFile, ctx.templateVars);
-    if (!headers['Content-Type'] && !headers['content-type']) {
+    const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+    if (!hasContentType) {
       headers['Content-Type'] = 'application/json';
     }
   }
@@ -116,9 +152,13 @@ export async function resolveHttpSpecMaterial(
 export async function dispatchSpecRequest(
   spec: HttpRequestSpec,
   ctx: ExecutedRequestContext,
+  options: { bypassBudget?: boolean; overrideSignal?: AbortSignal } = {},
 ): Promise<HttpDispatchResult> {
-  ctx.budget.consume(1);
+  if (!options.bypassBudget) {
+    ctx.budget.consume(1);
+  }
   const material = await resolveHttpSpecMaterial(spec, ctx);
+  const sig = options.overrideSignal ?? ctx.signal;
   return dispatchPinnedHttpRequest({
     url: material.url,
     method: spec.method,
@@ -128,7 +168,9 @@ export async function dispatchSpecRequest(
     safety: ctx.policy.safety,
     environment: ctx.policy.target.environment,
     tlsOptions: ctx.tlsOptions,
-    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(options.bypassBudget ? {} : { budget: ctx.budget }),
+    ...(ctx.agent ? { agent: ctx.agent } : {}),
+    ...(sig ? { signal: sig } : {}),
   });
 }
 
@@ -136,6 +178,7 @@ function extractVariablesFromResponse(
   extractMap: Record<string, string> | undefined,
   dispatch: HttpDispatchResult,
   templateVars: Record<string, string>,
+  runtimeTypedVars: Record<string, unknown>,
 ): Record<string, unknown> {
   const extractedValues: Record<string, unknown> = {};
   if (!extractMap) {
@@ -154,6 +197,7 @@ function extractVariablesFromResponse(
     if (val !== null) {
       extractedValues[varName] = val.typedValue;
       templateVars[varName] = val.stringValue;
+      runtimeTypedVars[varName] = val.typedValue;
     }
   }
   return extractedValues;
@@ -167,6 +211,7 @@ export async function executeSetupSteps(
     return { passed: true, errorMessage: null };
   }
 
+  const secrets = Array.from(ctx.secretSet);
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
     if (!step) {
@@ -177,7 +222,7 @@ export async function executeSetupSteps(
     if (res.transportError !== null || res.status === null) {
       return {
         passed: false,
-        errorMessage: `Setup step "${label}" failed: ${formatSafeSummary(res.transportError ?? 'no response', true, ctx.secretValues)}`,
+        errorMessage: `Setup step "${label}" failed: ${formatSafeSummary(res.transportError ?? 'no response', true, secrets)}`,
       };
     }
     if (!step.expectedStatus.includes(res.status)) {
@@ -186,7 +231,7 @@ export async function executeSetupSteps(
         errorMessage: `Setup step "${label}" returned status ${String(res.status)}, expected [${step.expectedStatus.join(', ')}]`,
       };
     }
-    extractVariablesFromResponse(step.extract, res, ctx.templateVars);
+    extractVariablesFromResponse(step.extract, res, ctx.templateVars, ctx.runtimeTypedVars);
   }
 
   return { passed: true, errorMessage: null };
@@ -198,6 +243,7 @@ export async function executeStateCheck(
   label: 'initialState' | 'finalState',
 ): Promise<{
   snapshot: StateSnapshotRecord;
+  headers: Record<string, string>;
   parsedJson: unknown;
   hasValidJson: boolean;
 }> {
@@ -211,61 +257,90 @@ export async function executeStateCheck(
         extracted: {},
         errorMessage: null,
       },
+      headers: {},
       parsedJson: undefined,
       hasValidJson: false,
     };
   }
 
   if (stateConfig.settleDelayMs && stateConfig.settleDelayMs > 0) {
-    await new Promise<void>((resolve) => setTimeout(resolve, stateConfig.settleDelayMs));
+    const proceeded = await abortableDelay(stateConfig.settleDelayMs, ctx.signal);
+    if (!proceeded) {
+      return {
+        snapshot: {
+          executed: false,
+          passed: false,
+          status: null,
+          bodySummary: null,
+          extracted: {},
+          errorMessage: `${label} cancelled during settleDelayMs`,
+        },
+        headers: {},
+        parsedJson: undefined,
+        hasValidJson: false,
+      };
+    }
   }
 
-  const res = await dispatchSpecRequest(stateConfig.request, ctx);
-  const bodySummary = res.bodyText
-    ? formatSafeSummary(res.bodyText.slice(0, 400), true, ctx.secretValues)
-    : null;
+  const pollDeadlineMs = stateConfig.poll ? performance.now() + stateConfig.poll.timeoutMs : 0;
 
-  if (res.transportError !== null || res.status === null) {
-    return {
-      snapshot: {
-        executed: true,
-        passed: false,
-        status: res.status,
-        bodySummary,
-        extracted: {},
-        errorMessage: `${label} request failed: ${formatSafeSummary(res.transportError ?? 'no response', true, ctx.secretValues)}`,
-      },
-      parsedJson: res.parsedJson,
-      hasValidJson: res.hasValidJson,
-    };
-  }
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const secrets = Array.from(ctx.secretSet);
+    const res = await dispatchSpecRequest(stateConfig.request, ctx);
+    const bodySummary = res.bodyText
+      ? formatSafeSummary(res.bodyText.slice(0, 400), true, secrets)
+      : null;
 
-  if (!stateConfig.expectedStatus.includes(res.status)) {
-    return {
-      snapshot: {
-        executed: true,
-        passed: false,
-        status: res.status,
-        bodySummary,
-        extracted: {},
-        errorMessage: `${label} returned status ${String(res.status)}, expected [${stateConfig.expectedStatus.join(', ')}]`,
-      },
-      parsedJson: res.parsedJson,
-      hasValidJson: res.hasValidJson,
-    };
-  }
+    let failureReason: string | null = null;
+    let extracted: Record<string, unknown> = {};
 
-  const extracted = extractVariablesFromResponse(stateConfig.extract, res, ctx.templateVars);
+    if (res.transportError !== null || res.status === null) {
+      failureReason = `${label} request failed: ${formatSafeSummary(res.transportError ?? 'no response', true, secrets)}`;
+    } else if (!stateConfig.expectedStatus.includes(res.status)) {
+      failureReason = `${label} returned status ${String(res.status)}, expected [${stateConfig.expectedStatus.join(', ')}]`;
+    } else {
+      extracted = extractVariablesFromResponse(
+        stateConfig.extract,
+        res,
+        ctx.templateVars,
+        ctx.runtimeTypedVars,
+      );
 
-  if (stateConfig.assertions.length > 0) {
-    const assertionRes = evaluateAssertionRules(stateConfig.assertions, {
-      status: res.status,
-      headers: res.headers,
-      parsedJson: res.parsedJson,
-      hasValidJson: res.hasValidJson,
-      runtimeVars: ctx.templateVars,
-    });
-    if (!assertionRes.passed) {
+      if (stateConfig.assertions.length > 0) {
+        const assertionRes = evaluateAssertionRules(stateConfig.assertions, {
+          status: res.status,
+          headers: res.headers,
+          parsedJson: res.parsedJson,
+          hasValidJson: res.hasValidJson,
+          runtimeVars: ctx.templateVars,
+          runtimeTypedVars: ctx.runtimeTypedVars,
+        });
+        if (!assertionRes.passed) {
+          failureReason = `${label} assertion failed: ${formatSafeSummary(assertionRes.failedDetail ?? 'unknown mismatch', true, secrets)}`;
+        }
+      }
+    }
+
+    if (failureReason === null) {
+      return {
+        snapshot: {
+          executed: true,
+          passed: true,
+          status: res.status,
+          bodySummary,
+          extracted,
+          errorMessage: null,
+        },
+        headers: res.headers,
+        parsedJson: res.parsedJson,
+        hasValidJson: res.hasValidJson,
+      };
+    }
+
+    const canPollAgain =
+      stateConfig.poll !== undefined && !ctx.signal?.aborted && performance.now() < pollDeadlineMs;
+
+    if (!canPollAgain) {
       return {
         snapshot: {
           executed: true,
@@ -273,8 +348,30 @@ export async function executeStateCheck(
           status: res.status,
           bodySummary,
           extracted,
-          errorMessage: `${label} assertion failed: ${assertionRes.failedDetail ?? 'unknown mismatch'}`,
+          errorMessage: failureReason,
         },
+        headers: res.headers,
+        parsedJson: res.parsedJson,
+        hasValidJson: res.hasValidJson,
+      };
+    }
+
+    const waitMs = Math.min(
+      stateConfig.poll?.intervalMs ?? 100,
+      Math.max(1, Math.round(pollDeadlineMs - performance.now())),
+    );
+    const proceeded = await abortableDelay(waitMs, ctx.signal);
+    if (!proceeded) {
+      return {
+        snapshot: {
+          executed: true,
+          passed: false,
+          status: res.status,
+          bodySummary,
+          extracted,
+          errorMessage: `${label} cancelled during polling`,
+        },
+        headers: res.headers,
         parsedJson: res.parsedJson,
         hasValidJson: res.hasValidJson,
       };
@@ -284,14 +381,15 @@ export async function executeStateCheck(
   return {
     snapshot: {
       executed: true,
-      passed: true,
-      status: res.status,
-      bodySummary,
-      extracted,
-      errorMessage: null,
+      passed: false,
+      status: null,
+      bodySummary: null,
+      extracted: {},
+      errorMessage: `${label} exceeded maximum poll attempts (200)`,
     },
-    parsedJson: res.parsedJson,
-    hasValidJson: res.hasValidJson,
+    headers: {},
+    parsedJson: undefined,
+    hasValidJson: false,
   };
 }
 
@@ -306,13 +404,23 @@ export async function executeCleanupStep(
     return 'skipped';
   }
 
+  const cleanupController = new AbortController();
+  const cleanupTimer = setTimeout(() => {
+    cleanupController.abort();
+  }, cleanup.timeoutMs);
+
   try {
-    const res = await dispatchSpecRequest(cleanup, ctx);
+    const res = await dispatchSpecRequest(cleanup, ctx, {
+      bypassBudget: true,
+      overrideSignal: cleanupController.signal,
+    });
     if (res.status !== null && cleanup.expectedStatus.includes(res.status)) {
       return 'passed';
     }
     return 'failed';
   } catch {
     return 'failed';
+  } finally {
+    clearTimeout(cleanupTimer);
   }
 }

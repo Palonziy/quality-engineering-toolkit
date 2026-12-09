@@ -21,6 +21,7 @@ import {
   resolveContainedFilePath,
 } from '../input/file-reader.js';
 import { looksLikeLiteralSecret, SENSITIVE_HEADER_NAMES } from '../security/redaction.js';
+import { isProductionHostname } from '../security/safety-guards.js';
 import { resolveEnvPlaceholders, type EnvResolutionContext } from './env-resolver.js';
 import {
   AllowedEnvironmentSchema,
@@ -32,9 +33,11 @@ import { BUILTIN_TEMPLATE_VARS } from './template-vars.js';
 export interface LoadedPolicyResult {
   resolvedPath: string;
   fileName: string;
+  policyBaseDir: string;
   policy: RacePolicyDocument;
   requiredEnvVars: string[];
   protectedPaths: string[];
+  secretValues: string[];
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
@@ -172,7 +175,7 @@ function assertNotProductionEnvironment(rawEnv: string, baseUrl: string): void {
   } catch {
     throw new CliUsageError(`Invalid target.baseUrl "${baseUrl}". Expected valid http(s) URL.`);
   }
-  if (/(?:^|\.)(?:prod|production)(?:\.|$)/i.test(parsedHost)) {
+  if (isProductionHostname(parsedHost)) {
     throw new CliUsageError(
       `Safety refusal: hostname "${parsedHost}" matches production naming pattern.`,
     );
@@ -268,13 +271,14 @@ function resolveRequestSpec(
   rawSpec: {
     method: HttpRequestSpec['method'];
     path: string;
-    timeoutMs: number;
+    timeoutMs?: number | undefined;
     auth?: string | undefined;
     headers?: Record<string, string> | undefined;
     query?: Record<string, string> | undefined;
     body?: unknown;
     bodyFile?: string | undefined;
   },
+  defaultTimeoutMs: number,
   label: string,
   cleanAuth: Record<string, AuthConfig>,
   baseDir: string,
@@ -316,7 +320,7 @@ function resolveRequestSpec(
   return {
     method: rawSpec.method,
     path: resolveEnvPlaceholders(rawSpec.path, envCtx, deferredVars),
-    timeoutMs: rawSpec.timeoutMs,
+    timeoutMs: rawSpec.timeoutMs ?? defaultTimeoutMs,
     ...(rawSpec.auth !== undefined ? { auth: rawSpec.auth } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(query !== undefined ? { query } : {}),
@@ -331,9 +335,11 @@ export function parseRacePolicyContent(
   env: Record<string, string | undefined> = process.env,
   options: { baseDir?: string; protectedPaths?: string[] } = {},
 ): {
+  policyBaseDir: string;
   policy: RacePolicyDocument;
   requiredEnvVars: string[];
   protectedPaths: string[];
+  secretValues: string[];
 } {
   let rawData: unknown;
   try {
@@ -356,9 +362,14 @@ export function parseRacePolicyContent(
 
   const parsed = RawRacePolicySchema.safeParse(mergedLayer);
   if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    const loc = first && first.path.length > 0 ? first.path.join('.') : 'root';
-    const msg = first ? `${loc}: ${first.message}` : 'schema validation failed';
+    const formattedIssues = parsed.error.issues
+      .slice(0, 5)
+      .map((iss) => {
+        const loc = iss.path.length > 0 ? iss.path.join('.') : 'root';
+        return `${loc}: ${iss.message}`;
+      })
+      .join('; ');
+    const msg = formattedIssues || 'schema validation failed';
     if (msg.includes('literal secret') || msg.includes('allowedHosts')) {
       throw new CliUsageError(`Policy validation blocked (${msg}).`);
     }
@@ -366,7 +377,13 @@ export function parseRacePolicyContent(
   }
 
   const raw = parsed.data;
-  const envCtx: EnvResolutionContext = { env, missingVars: new Set<string>() };
+  const resolvedValues: string[] = [];
+  const envCtx: EnvResolutionContext = {
+    env,
+    missingVars: new Set<string>(),
+    resolvedValues,
+  };
+  const defaultTimeoutMs = raw.scenario.concurrency.requestTimeoutMs;
 
   const deferredVars = new Set<string>(BUILTIN_TEMPLATE_VARS);
   for (const step of raw.scenario.setup ?? []) {
@@ -375,6 +392,9 @@ export function parseRacePolicyContent(
   for (const k of Object.keys(raw.scenario.initialState?.extract ?? {})) deferredVars.add(k);
   for (const k of Object.keys(raw.scenario.operation.extract ?? {})) deferredVars.add(k);
   for (const k of Object.keys(raw.scenario.finalState?.extract ?? {})) deferredVars.add(k);
+  for (const wd of raw.scenario.operation.workerData ?? []) {
+    for (const k of Object.keys(wd)) deferredVars.add(k);
+  }
 
   const resolvedBaseUrl = resolveEnvPlaceholders(raw.target.baseUrl, envCtx).trim();
   const normalizedAllowedHosts = raw.safety.allowedHosts.map((h) =>
@@ -413,6 +433,7 @@ export function parseRacePolicyContent(
     const label = rs.name ? `scenario.setup[${rs.name}]` : `scenario.setup[${String(idx)}]`;
     const reqSpec = resolveRequestSpec(
       rs,
+      defaultTimeoutMs,
       label,
       cleanAuth,
       baseDir,
@@ -432,6 +453,7 @@ export function parseRacePolicyContent(
     ? {
         request: resolveRequestSpec(
           raw.scenario.initialState.request,
+          defaultTimeoutMs,
           'scenario.initialState.request',
           cleanAuth,
           baseDir,
@@ -443,6 +465,9 @@ export function parseRacePolicyContent(
         ...(raw.scenario.initialState.settleDelayMs !== undefined
           ? { settleDelayMs: raw.scenario.initialState.settleDelayMs }
           : {}),
+        ...(raw.scenario.initialState.poll !== undefined
+          ? { poll: raw.scenario.initialState.poll }
+          : {}),
         ...(raw.scenario.initialState.extract !== undefined
           ? { extract: raw.scenario.initialState.extract }
           : {}),
@@ -450,8 +475,17 @@ export function parseRacePolicyContent(
       }
     : undefined;
 
+  for (const poolAuth of raw.scenario.operation.authPool ?? []) {
+    if (!cleanAuth[poolAuth]) {
+      throw new CliUsageError(
+        `scenario.operation.authPool references unknown auth profile "${poolAuth}".`,
+      );
+    }
+  }
+
   const opReq = resolveRequestSpec(
     raw.scenario.operation,
+    defaultTimeoutMs,
     'scenario.operation',
     cleanAuth,
     baseDir,
@@ -463,6 +497,12 @@ export function parseRacePolicyContent(
     ...opReq,
     ...(raw.scenario.operation.readOnly !== undefined
       ? { readOnly: raw.scenario.operation.readOnly }
+      : {}),
+    ...(raw.scenario.operation.authPool !== undefined
+      ? { authPool: raw.scenario.operation.authPool }
+      : {}),
+    ...(raw.scenario.operation.workerData !== undefined
+      ? { workerData: raw.scenario.operation.workerData }
       : {}),
     expectedSuccessStatuses: raw.scenario.operation.expectedSuccessStatuses,
     expectedConflictStatuses: raw.scenario.operation.expectedConflictStatuses,
@@ -489,6 +529,7 @@ export function parseRacePolicyContent(
     ? {
         request: resolveRequestSpec(
           raw.scenario.reconcile.request,
+          defaultTimeoutMs,
           'scenario.reconcile.request',
           cleanAuth,
           baseDir,
@@ -497,6 +538,10 @@ export function parseRacePolicyContent(
           protectedPaths,
         ),
         expectedStatus: raw.scenario.reconcile.expectedStatus,
+        ...(raw.scenario.reconcile.settleDelayMs !== undefined
+          ? { settleDelayMs: raw.scenario.reconcile.settleDelayMs }
+          : {}),
+        ...(raw.scenario.reconcile.poll !== undefined ? { poll: raw.scenario.reconcile.poll } : {}),
         ...(raw.scenario.reconcile.effectCountPath !== undefined
           ? { effectCountPath: raw.scenario.reconcile.effectCountPath }
           : {}),
@@ -510,6 +555,7 @@ export function parseRacePolicyContent(
     ? {
         request: resolveRequestSpec(
           raw.scenario.finalState.request,
+          defaultTimeoutMs,
           'scenario.finalState.request',
           cleanAuth,
           baseDir,
@@ -520,6 +566,9 @@ export function parseRacePolicyContent(
         expectedStatus: raw.scenario.finalState.expectedStatus,
         ...(raw.scenario.finalState.settleDelayMs !== undefined
           ? { settleDelayMs: raw.scenario.finalState.settleDelayMs }
+          : {}),
+        ...(raw.scenario.finalState.poll !== undefined
+          ? { poll: raw.scenario.finalState.poll }
           : {}),
         ...(raw.scenario.finalState.extract !== undefined
           ? { extract: raw.scenario.finalState.extract }
@@ -639,7 +688,13 @@ export function parseRacePolicyContent(
     qualityGate: raw.qualityGate,
   };
 
-  return { policy, requiredEnvVars, protectedPaths };
+  return {
+    policyBaseDir: baseDir,
+    policy,
+    requiredEnvVars,
+    protectedPaths,
+    secretValues: Array.from(new Set(resolvedValues)),
+  };
 }
 
 export function loadRacePolicyFile(
@@ -654,8 +709,10 @@ export function loadRacePolicyFile(
   return {
     resolvedPath: loaded.resolvedPath,
     fileName: loaded.fileName,
+    policyBaseDir: parsed.policyBaseDir,
     policy: parsed.policy,
     requiredEnvVars: parsed.requiredEnvVars,
     protectedPaths: parsed.protectedPaths,
+    secretValues: parsed.secretValues,
   };
 }

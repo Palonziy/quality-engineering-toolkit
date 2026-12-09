@@ -1,5 +1,7 @@
 import net from 'node:net';
 import tls from 'node:tls';
+import { EXIT_CODES } from '../cli/exit-codes.js';
+import { RaceGuardError } from '../domain/errors.js';
 import type { AllowedEnvironment, SafetyConfig } from '../domain/types.js';
 import {
   assertUrlSafetyPreFlight,
@@ -7,15 +9,30 @@ import {
 } from '../security/safety-guards.js';
 import { ReleaseBarrier } from './barrier.js';
 import {
+  decompressBoundedBody,
+  getSniServername,
   type HttpDispatchResult,
   type LoadedTlsOptions,
   tryParseJsonBody,
 } from './http1-client.js';
 import type { BatchHttpRequestItem } from './http2-single-packet.js';
 
-function decodeChunkedBody(raw: Buffer): Buffer {
+function validateHeaderPart(name: string, value: string): void {
+  if (/[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) {
+    throw new RaceGuardError(
+      'Header name or value contains disallowed CR/LF or null characters',
+      EXIT_CODES.INPUT_ERROR,
+    );
+  }
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+    throw new RaceGuardError(`Invalid HTTP header name "${name}"`, EXIT_CODES.INPUT_ERROR);
+  }
+}
+
+function decodeChunkedBody(raw: Buffer): { decoded: Buffer; complete: boolean } {
   const parts: Buffer[] = [];
   let offset = 0;
+  let complete = false;
   while (offset < raw.length) {
     const lineEnd = raw.indexOf('\r\n', offset);
     if (lineEnd === -1) {
@@ -27,6 +44,7 @@ function decodeChunkedBody(raw: Buffer): Buffer {
       break;
     }
     if (chunkSize === 0) {
+      complete = raw.indexOf('\r\n\r\n', lineEnd) !== -1 || raw.indexOf('\r\n', lineEnd + 2) !== -1;
       break;
     }
     const dataStart = lineEnd + 2;
@@ -38,12 +56,70 @@ function decodeChunkedBody(raw: Buffer): Buffer {
     parts.push(raw.subarray(dataStart, dataEnd));
     offset = dataEnd + 2;
   }
-  return Buffer.concat(parts);
+  return { decoded: Buffer.concat(parts), complete };
+}
+
+function skipInterim1xxHeaders(raw: Buffer): { headerStart: number; headerEnd: number } | null {
+  let searchFrom = 0;
+  while (searchFrom < raw.length) {
+    const headerEnd = raw.indexOf('\r\n\r\n', searchFrom);
+    if (headerEnd === -1) {
+      return null;
+    }
+    const block = raw.subarray(searchFrom, headerEnd).toString('latin1');
+    const firstLine = block.split('\r\n')[0] ?? '';
+    const m = /^HTTP\/\d\.\d\s+(\d{3})/.exec(firstLine);
+    const code = m ? Number(m[1]) : null;
+    if (code !== null && code >= 100 && code < 200) {
+      searchFrom = headerEnd + 4;
+      continue;
+    }
+    return { headerStart: searchFrom, headerEnd };
+  }
+  return null;
+}
+
+function isHttp1ResponseComplete(raw: Buffer): boolean {
+  const headerPos = skipInterim1xxHeaders(raw);
+  if (!headerPos) {
+    return false;
+  }
+  const headerText = raw.subarray(headerPos.headerStart, headerPos.headerEnd).toString('latin1');
+  const lines = headerText.split('\r\n').slice(1);
+  let transferEncoding = '';
+  let contentLength: number | null = null;
+
+  for (const line of lines) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) {
+      continue;
+    }
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    if (key === 'transfer-encoding') {
+      transferEncoding = val.toLowerCase();
+    } else if (key === 'content-length') {
+      const parsed = Number.parseInt(val, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        contentLength = parsed;
+      }
+    }
+  }
+
+  const bodyRaw = raw.subarray(headerPos.headerEnd + 4);
+  if (transferEncoding.includes('chunked')) {
+    return decodeChunkedBody(bodyRaw).complete;
+  }
+  if (contentLength !== null) {
+    return bodyRaw.byteLength >= contentLength;
+  }
+  return false;
 }
 
 function parseRawHttp1Response(
   raw: Buffer,
   maxResponseBytes: number,
+  forcedTruncated = false,
 ): {
   status: number | null;
   headers: Record<string, string>;
@@ -52,19 +128,19 @@ function parseRawHttp1Response(
   bytesReceived: number;
   truncated: boolean;
 } {
-  const headerEnd = raw.indexOf('\r\n\r\n');
-  if (headerEnd === -1) {
+  const headerPos = skipInterim1xxHeaders(raw);
+  if (!headerPos) {
     return {
       status: null,
       headers: {},
       setCookies: [],
       bodyText: '',
       bytesReceived: 0,
-      truncated: false,
+      truncated: forcedTruncated,
     };
   }
 
-  const headerText = raw.subarray(0, headerEnd).toString('latin1');
+  const headerText = raw.subarray(headerPos.headerStart, headerPos.headerEnd).toString('latin1');
   const lines = headerText.split('\r\n');
   const statusLine = lines[0] ?? '';
   const statusMatch = /^HTTP\/\d\.\d\s+(\d{3})/.exec(statusLine);
@@ -92,24 +168,31 @@ function parseRawHttp1Response(
     }
   }
 
-  let bodyBuf = raw.subarray(headerEnd + 4);
-  if ((headers['transfer-encoding'] ?? '').toLowerCase().includes('chunked')) {
-    bodyBuf = decodeChunkedBody(bodyBuf);
+  let bodyBuf = raw.subarray(headerPos.headerEnd + 4);
+  const isChunked = (headers['transfer-encoding'] ?? '').toLowerCase().includes('chunked');
+  if (isChunked) {
+    bodyBuf = decodeChunkedBody(bodyBuf).decoded;
+  } else if (headers['content-length'] !== undefined) {
+    const declaredLen = Number.parseInt(headers['content-length'], 10);
+    if (Number.isFinite(declaredLen) && declaredLen >= 0 && bodyBuf.byteLength > declaredLen) {
+      bodyBuf = bodyBuf.subarray(0, declaredLen);
+    }
   }
 
-  let truncated = false;
-  if (bodyBuf.byteLength > maxResponseBytes) {
-    bodyBuf = bodyBuf.subarray(0, maxResponseBytes);
-    truncated = true;
-  }
+  const decoded = decompressBoundedBody(
+    bodyBuf,
+    headers['content-encoding'],
+    maxResponseBytes,
+    forcedTruncated,
+  );
 
   return {
     status,
     headers,
     setCookies,
-    bodyText: bodyBuf.toString('utf8'),
-    bytesReceived: bodyBuf.byteLength,
-    truncated,
+    bodyText: decoded.text,
+    bytesReceived: decoded.bytesReceived,
+    truncated: decoded.truncated,
   };
 }
 
@@ -128,6 +211,7 @@ function buildRawHttp1RequestBuffer(item: BatchHttpRequestItem): Buffer {
   const bodyBuf = item.body !== undefined ? Buffer.from(item.body, 'utf8') : Buffer.alloc(0);
 
   for (const [k, v] of Object.entries(item.headers)) {
+    validateHeaderPart(k, v);
     const lower = k.toLowerCase();
     if (lower === 'host' || lower === 'connection') {
       continue;
@@ -135,7 +219,12 @@ function buildRawHttp1RequestBuffer(item: BatchHttpRequestItem): Buffer {
     lines.push(`${k}: ${v}`);
   }
 
-  if (bodyBuf.byteLength > 0 && !hasContentLength) {
+  const requiresLength =
+    bodyBuf.byteLength > 0 ||
+    item.method === 'POST' ||
+    item.method === 'PUT' ||
+    item.method === 'PATCH';
+  if (requiresLength && !hasContentLength) {
     lines.push(`Content-Length: ${String(bodyBuf.byteLength)}`);
   }
 
@@ -150,34 +239,102 @@ export async function executeHttp1LastByteBatch(
     environment: AllowedEnvironment;
     tlsOptions?: LoadedTlsOptions;
     signal?: AbortSignal;
+    preFlushDelayMs?: number;
   },
 ): Promise<HttpDispatchResult[]> {
   if (items.length === 0) {
     return [];
   }
 
+  if (options.signal?.aborted) {
+    const now = performance.now();
+    return items.map(() => ({
+      status: null,
+      headers: {},
+      setCookies: [],
+      bodyText: '',
+      parsedJson: undefined,
+      hasValidJson: false,
+      bytesReceived: 0,
+      timedOut: false,
+      cancelled: true,
+      truncated: false,
+      transportError: 'Request aborted before http1-last-byte batch dispatch',
+      invokedAtMs: now,
+      completedAtMs: now,
+    }));
+  }
+
   const barrier = new ReleaseBarrier(items.length);
 
   return Promise.all(
     items.map(async (item) => {
-      assertUrlSafetyPreFlight(item.url, options.safety, options.environment, 'http1-last-byte');
-      const pinned = await verifyTargetAddressPreConnect(
-        item.url,
-        options.safety,
-        options.environment,
-      );
-      const parsed = new URL(item.url);
+      let host: string;
+      let parsed: URL;
+      let rawReq: Buffer;
+
+      try {
+        assertUrlSafetyPreFlight(item.url, options.safety, options.environment, 'http1-last-byte');
+        const pinned = await verifyTargetAddressPreConnect(
+          item.url,
+          options.safety,
+          options.environment,
+        );
+        parsed = new URL(item.url);
+        host = pinned ? pinned.address : parsed.hostname;
+        rawReq = buildRawHttp1RequestBuffer(item);
+      } catch (err) {
+        barrier.releaseAll();
+        const now = performance.now();
+        return {
+          status: null,
+          headers: {},
+          setCookies: [],
+          bodyText: '',
+          parsedJson: undefined,
+          hasValidJson: false,
+          bytesReceived: 0,
+          timedOut: false,
+          cancelled: false,
+          truncated: false,
+          transportError: err instanceof Error ? err.message : 'Pre-connect preparation failed',
+          invokedAtMs: now,
+          completedAtMs: now,
+        };
+      }
+
       const isHttps = parsed.protocol === 'https:';
       const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
-      const host = pinned ? pinned.address : parsed.hostname;
-      const rawReq = buildRawHttp1RequestBuffer(item);
+      const sniServername = isHttps ? getSniServername(parsed.hostname) : undefined;
       const prefix = rawReq.subarray(0, Math.max(0, rawReq.byteLength - 1));
       const lastByte = rawReq.subarray(Math.max(0, rawReq.byteLength - 1));
 
       return new Promise<HttpDispatchResult>((resolve) => {
+        if (options.signal?.aborted) {
+          barrier.releaseAll();
+          const now = performance.now();
+          resolve({
+            status: null,
+            headers: {},
+            setCookies: [],
+            bodyText: '',
+            parsedJson: undefined,
+            hasValidJson: false,
+            bytesReceived: 0,
+            timedOut: false,
+            cancelled: true,
+            truncated: false,
+            transportError: 'Request cancelled before connect',
+            invokedAtMs: now,
+            completedAtMs: now,
+          });
+          return;
+        }
+
         let settled = false;
         let timedOut = false;
         let cancelled = false;
+        let forcedTruncated = false;
         let invokedAtMs = performance.now();
         const chunks: Buffer[] = [];
         let totalRawBytes = 0;
@@ -186,7 +343,7 @@ export async function executeHttp1LastByteBatch(
           ? tls.connect({
               host,
               port,
-              servername: parsed.hostname,
+              ...(sniServername !== undefined ? { servername: sniServername } : {}),
               rejectUnauthorized: options.tlsOptions?.rejectUnauthorized ?? true,
               ...(options.tlsOptions?.ca ? { ca: options.tlsOptions.ca } : {}),
               ...(options.tlsOptions?.cert ? { cert: options.tlsOptions.cert } : {}),
@@ -226,7 +383,11 @@ export async function executeHttp1LastByteBatch(
           }
 
           const rawBuf = Buffer.concat(chunks);
-          const parsedResp = parseRawHttp1Response(rawBuf, options.safety.maxResponseBytes);
+          const parsedResp = parseRawHttp1Response(
+            rawBuf,
+            options.safety.maxResponseBytes,
+            forcedTruncated,
+          );
           const { parsedJson, hasValidJson } = tryParseJsonBody(parsedResp.bodyText);
           resolve({
             status: parsedResp.status,
@@ -264,20 +425,37 @@ export async function executeHttp1LastByteBatch(
             return;
           }
           socket.write(prefix, () => {
-            void barrier.arriveAndWait(options.signal).then(() => {
-              if (settled) {
-                return;
-              }
-              invokedAtMs = performance.now();
-              socket.write(lastByte);
-            });
+            const delay = options.preFlushDelayMs ?? 10;
+            const afterDelay = (): void => {
+              void barrier.arriveAndWait(options.signal).then(() => {
+                if (settled) {
+                  return;
+                }
+                invokedAtMs = performance.now();
+                socket.write(lastByte);
+              });
+            };
+            if (delay > 0) {
+              setTimeout(afterDelay, delay);
+            } else {
+              afterDelay();
+            }
           });
         });
 
         socket.on('data', (chunk: Buffer) => {
+          if (settled) {
+            return;
+          }
           totalRawBytes += chunk.byteLength;
           chunks.push(chunk);
+          const combined = Buffer.concat(chunks);
           if (totalRawBytes > options.safety.maxResponseBytes + 65536) {
+            forcedTruncated = true;
+            finish(null);
+            return;
+          }
+          if (isHttp1ResponseComplete(combined)) {
             finish(null);
           }
         });

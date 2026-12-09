@@ -16,17 +16,49 @@ inputs:
     description: 'Optional output report file path'
     required: false
     default: ''
+  overwrite:
+    description: 'Overwrite existing report file when report-path is set (true/false)'
+    required: false
+    default: 'false'
+  write-step-summary:
+    description: 'Append Markdown report summary to GITHUB_STEP_SUMMARY when available'
+    required: false
+    default: 'true'
 runs:
   using: 'composite'
   steps:
     - name: Run RaceGuard
       shell: bash
       run: |
-        ARGS=("run" "--config" "${{ inputs.config }}" "--format" "${{ inputs.format }}")
+        set -euo pipefail
+        CMD="run"
+        ARGS=()
+        if [[ "${{ inputs.config }}" == *"*"* || "${{ inputs.config }}" == *"?"* || "${{ inputs.config }}" == *" "* ]]; then
+          CMD="suite"
+          read -r -a PATTERNS <<< "${{ inputs.config }}"
+          ARGS+=("${PATTERNS[@]}")
+        else
+          ARGS+=("--config" "${{ inputs.config }}")
+        fi
+
+        ARGS+=("--format" "${{ inputs.format }}")
         if [ "${{ inputs.allow-writes }}" = "true" ]; then
           ARGS+=("--allow-writes")
         fi
         if [ -n "${{ inputs.report-path }}" ]; then
           ARGS+=("--out" "${{ inputs.report-path }}")
+          if [ "${{ inputs.overwrite }}" = "true" ]; then
+            ARGS+=("--overwrite")
+          fi
         fi
-        npx raceguard "${ARGS[@]}"
+
+        RUNNER=(npx -y api-concurrency-invariant-tester@0.1.0)
+        if [ -f "dist/cli/bin.js" ]; then
+          RUNNER=(node dist/cli/bin.js)
+        fi
+
+        "${RUNNER[@]}" "$CMD" "${ARGS[@]}"
+
+        if [ "${{ inputs.write-step-summary }}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ "$CMD" = "run" ]; then
+          "${RUNNER[@]}" run --config "${{ inputs.config }}" --format markdown $( [ "${{ inputs.allow-writes }}" = "true" ] && echo "--allow-writes" ) >> "$GITHUB_STEP_SUMMARY" || true
+        fi
