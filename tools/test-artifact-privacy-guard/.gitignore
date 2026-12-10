@@ -1,0 +1,8 @@
+/target/
+**/target/
+*.rs.bk
+*.profraw
+*.profdata
+/fuzz/artifacts/
+/fuzz/corpus/
+/.DS_Store

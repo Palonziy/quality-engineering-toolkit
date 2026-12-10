@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/artifact-guard-core"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88.0"
+license = "MIT"
+repository = "https://github.com/Palonziy/test-artifact-privacy-guard"
+description = "Format-aware secret & PII detection, CI policy gating, and safe sanitization for software testing artifacts."
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+all = { level = "warn", priority = -1 }
+
+[package]
+name = "test-artifact-privacy-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "artifact-guard"
+path = "src/main.rs"
+
+[dependencies]
+artifact-guard-core = { path = "crates/artifact-guard-core" }
+clap = { version = "4.6", features = ["derive", "env"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+criterion = "0.8"
+predicates = "3.1"
+proptest = "1.12"
+tempfile = "3.19"
+zip = "9.0"
+
+[[bench]]
+name = "scan_bench"
+harness = false
+
+[lints]
+workspace = true

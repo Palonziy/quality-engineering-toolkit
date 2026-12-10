@@ -1,0 +1,42 @@
+[package]
+name = "artifact-guard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+artifact-guard-core = { path = "../crates/artifact-guard-core" }
+
+[[bin]]
+name = "fuzz_zip_trace"
+path = "fuzz_targets/fuzz_zip_trace.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_har_parser"
+path = "fuzz_targets/fuzz_har_parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_newman_parser"
+path = "fuzz_targets/fuzz_newman_parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_junit_xml"
+path = "fuzz_targets/fuzz_junit_xml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_policy_config"
+path = "fuzz_targets/fuzz_policy_config.rs"
+test = false
+doc = false

@@ -1,0 +1,51 @@
+name: "Test Artifact Privacy Guard"
+description: "Scan and sanitize QA test artifacts (Playwright traces, HAR, Newman, Allure, JUnit XML, logs) offline before CI upload."
+inputs:
+  paths:
+    description: "Space-separated paths to artifact files or directories"
+    required: true
+  policy:
+    description: "Optional path to privacy-policy.yaml or .toml"
+    required: false
+    default: ""
+  format:
+    description: "Report format: terminal, json, markdown, sarif, html"
+    required: false
+    default: "markdown"
+  fail-on:
+    description: "Comma-separated severities that fail the gate (e.g. critical,high)"
+    required: false
+    default: ""
+  sanitize-output:
+    description: "Optional output directory to emit sanitized artifact copies"
+    required: false
+    default: ""
+outputs:
+  report-path:
+    description: "Path to generated scan report"
+    value: ${{ steps.run.outputs.report_path }}
+runs:
+  using: "composite"
+  steps:
+    - name: Run artifact-guard
+      id: run
+      shell: bash
+      run: |
+        set -euo pipefail
+        REPORT_FILE="${RUNNER_TEMP}/artifact-guard-report.${{ inputs.format == 'json' && 'json' || inputs.format == 'sarif' && 'sarif' || inputs.format == 'html' && 'html' || 'md' }}"
+        ARGS=("scan" ${{ inputs.paths }} "--format" "${{ inputs.format }}" "--out" "${REPORT_FILE}" "--ci")
+        if [[ -n "${{ inputs.policy }}" ]]; then
+          ARGS+=("--policy" "${{ inputs.policy }}")
+        fi
+        if [[ -n "${{ inputs.fail-on }}" ]]; then
+          ARGS+=("--fail-on" "${{ inputs.fail-on }}")
+        fi
+        if [[ -n "${{ inputs.sanitize-output }}" ]]; then
+          SANITIZE_ARGS=("sanitize" ${{ inputs.paths }} "--output" "${{ inputs.sanitize-output }}")
+          if [[ -n "${{ inputs.policy }}" ]]; then
+            SANITIZE_ARGS+=("--policy" "${{ inputs.policy }}")
+          fi
+          artifact-guard "${SANITIZE_ARGS[@]}"
+        fi
+        artifact-guard "${ARGS[@]}"
+        echo "report_path=${REPORT_FILE}" >> "${GITHUB_OUTPUT}"
