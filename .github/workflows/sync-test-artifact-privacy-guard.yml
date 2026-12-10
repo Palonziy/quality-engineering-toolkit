@@ -1,0 +1,57 @@
+name: Sync Test Artifact Privacy Guard
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run git subtree split without pushing to downstream repository'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-test-artifact-privacy-guard
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Subtree Split & Fast-Forward Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard target branch for live push
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "Live synchronization may only be triggered from refs/heads/main." >&2
+          exit 1
+
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Split tools/test-artifact-privacy-guard history
+        run: |
+          git subtree split --prefix=tools/test-artifact-privacy-guard -b split/test-artifact-privacy-guard
+          git log -n 5 --oneline split/test-artifact-privacy-guard
+
+      - name: Push fast-forward to standalone repository
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+        env:
+          SYNC_REPO_TOKEN: ${{ secrets.ARTIFACT_GUARD_SYNC_TOKEN }}
+          TARGET_REPO: ${{ vars.ARTIFACT_GUARD_TARGET_REPO }}
+        run: |
+          if [ -z "$SYNC_REPO_TOKEN" ] || [ -z "$TARGET_REPO" ]; then
+            echo "Missing ARTIFACT_GUARD_SYNC_TOKEN secret or ARTIFACT_GUARD_TARGET_REPO variable." >&2
+            exit 1
+          fi
+          if ! printf '%s' "$TARGET_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "Invalid ARTIFACT_GUARD_TARGET_REPO format; expected owner/repo." >&2
+            exit 1
+          fi
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$SYNC_REPO_TOKEN" | base64 -w 0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push "https://github.com/${TARGET_REPO}.git" \
+            split/test-artifact-privacy-guard:main

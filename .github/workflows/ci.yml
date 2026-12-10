@@ -8,6 +8,8 @@ on:
       - 'tools/api-rate-limit-inspector/**'
       - 'tools/api-authz-regression/**'
       - 'tools/api-consistency-probe/**'
+      - 'tools/api-concurrency-invariant-tester/**'
+      - 'tools/test-artifact-privacy-guard/**'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
@@ -16,6 +18,8 @@ on:
       - 'tools/api-rate-limit-inspector/**'
       - 'tools/api-authz-regression/**'
       - 'tools/api-consistency-probe/**'
+      - 'tools/api-concurrency-invariant-tester/**'
+      - 'tools/test-artifact-privacy-guard/**'
       - '.github/workflows/ci.yml'
 
 permissions:
@@ -173,3 +177,70 @@ jobs:
 
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
+
+  api-concurrency-invariant-tester:
+    name: api-concurrency-invariant-tester (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/api-concurrency-invariant-tester
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: tools/api-concurrency-invariant-tester/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify lint, typecheck, build, and tests
+        run: npm run verify
+
+      - name: Validate npm package contents
+        run: npm pack --dry-run
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+  test-artifact-privacy-guard:
+    name: test-artifact-privacy-guard (Rust stable)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/test-artifact-privacy-guard
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/test-artifact-privacy-guard -> target
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets
+
+      - name: Check benchmarks
+        run: cargo check --benches

@@ -23,13 +23,50 @@ Automated test suites produce rich diagnostic evidence—Playwright `.zip` trace
 
 ## Installation
 
+### Prebuilt Binaries (No Rust Toolchain Required)
+
+Download the latest archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Palonziy/test-artifact-privacy-guard/releases):
+
+**Linux (`x86_64`):**
 ```bash
-cargo install --path .
+curl -fsSL https://github.com/Palonziy/test-artifact-privacy-guard/releases/latest/download/artifact-guard-linux-x86_64.tar.gz -o artifact-guard.tar.gz
+tar -xzf artifact-guard.tar.gz artifact-guard
+chmod +x artifact-guard
+./artifact-guard --version
 ```
 
-Or build from source:
+**macOS (`arm64`):**
+```bash
+curl -fsSL https://github.com/Palonziy/test-artifact-privacy-guard/releases/latest/download/artifact-guard-macos-aarch64.tar.gz -o artifact-guard.tar.gz
+tar -xzf artifact-guard.tar.gz artifact-guard
+chmod +x artifact-guard
+./artifact-guard --version
+```
+
+**Windows (`x86_64` PowerShell):**
+```powershell
+Invoke-WebRequest -Uri https://github.com/Palonziy/test-artifact-privacy-guard/releases/latest/download/artifact-guard-windows-x86_64.zip -OutFile artifact-guard.zip
+Expand-Archive -Path artifact-guard.zip -DestinationPath .\artifact-guard-bin -Force
+.\artifact-guard-bin\artifact-guard.exe --version
+```
+
+### GitHub Actions
+
+```yaml
+- name: Guard test artifacts before upload
+  uses: Palonziy/test-artifact-privacy-guard@v0.1.0
+  with:
+    paths: ./test-results
+    format: sarif
+    fail-on: critical,high
+    sanitize-output: ./safe-artifacts
+```
+
+### Build from Source (Rust 1.88+)
 
 ```bash
+cargo install --git https://github.com/Palonziy/test-artifact-privacy-guard
+# or locally:
 cargo build --release
 ```
 

@@ -4,6 +4,10 @@ inputs:
   paths:
     description: "Space-separated paths to artifact files or directories"
     required: true
+  version:
+    description: "Release tag to download (e.g. v0.1.0 or latest)"
+    required: false
+    default: "latest"
   policy:
     description: "Optional path to privacy-policy.yaml or .toml"
     required: false
@@ -16,6 +20,10 @@ inputs:
     description: "Comma-separated severities that fail the gate (e.g. critical,high)"
     required: false
     default: ""
+  fail-on-uninspected:
+    description: "Set to true to fail the gate when uninspected binary/media artifacts exist"
+    required: false
+    default: "false"
   sanitize-output:
     description: "Optional output directory to emit sanitized artifact copies"
     required: false
@@ -27,25 +35,81 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Install artifact-guard binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v artifact-guard >/dev/null 2>&1; then
+          exit 0
+        fi
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}:${ARCH}" in
+          Linux:x86_64)
+            ASSET="artifact-guard-linux-x86_64.tar.gz"
+            ;;
+          Darwin:arm64)
+            ASSET="artifact-guard-macos-aarch64.tar.gz"
+            ;;
+          *)
+            echo "No prebuilt archive for ${OS}/${ARCH}; install via 'cargo install --git https://github.com/Palonziy/test-artifact-privacy-guard'" >&2
+            exit 1
+            ;;
+        esac
+
+        REPO="Palonziy/test-artifact-privacy-guard"
+        VERSION="${{ inputs.version }}"
+        if [[ "${VERSION}" == "latest" ]]; then
+          BASE_URL="https://github.com/${REPO}/releases/latest/download"
+        else
+          BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+        fi
+
+        BIN_DIR="${RUNNER_TEMP}/artifact-guard-bin"
+        mkdir -p "${BIN_DIR}"
+        curl -fsSL "${BASE_URL}/${ASSET}" -o "${BIN_DIR}/${ASSET}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${BIN_DIR}/SHA256SUMS.txt"
+        (
+          cd "${BIN_DIR}"
+          grep " ${ASSET}\$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "${ASSET}" artifact-guard
+          chmod +x artifact-guard
+        )
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
     - name: Run artifact-guard
       id: run
       shell: bash
       run: |
         set -euo pipefail
-        REPORT_FILE="${RUNNER_TEMP}/artifact-guard-report.${{ inputs.format == 'json' && 'json' || inputs.format == 'sarif' && 'sarif' || inputs.format == 'html' && 'html' || 'md' }}"
-        ARGS=("scan" ${{ inputs.paths }} "--format" "${{ inputs.format }}" "--out" "${REPORT_FILE}" "--ci")
+        EXT="md"
+        case "${{ inputs.format }}" in
+          json) EXT="json" ;;
+          sarif) EXT="sarif" ;;
+          html) EXT="html" ;;
+          terminal|text) EXT="txt" ;;
+        esac
+        REPORT_FILE="${RUNNER_TEMP}/artifact-guard-report.${EXT}"
+        read -r -a TARGET_PATHS <<< "${{ inputs.paths }}"
+
+        if [[ -n "${{ inputs.sanitize-output }}" ]]; then
+          SANITIZE_ARGS=("sanitize" "${TARGET_PATHS[@]}" "--output" "${{ inputs.sanitize-output }}")
+          if [[ -n "${{ inputs.policy }}" ]]; then
+            SANITIZE_ARGS+=("--policy" "${{ inputs.policy }}")
+          fi
+          artifact-guard "${SANITIZE_ARGS[@]}"
+        fi
+
+        ARGS=("scan" "${TARGET_PATHS[@]}" "--format" "${{ inputs.format }}" "--out" "${REPORT_FILE}" "--ci")
         if [[ -n "${{ inputs.policy }}" ]]; then
           ARGS+=("--policy" "${{ inputs.policy }}")
         fi
         if [[ -n "${{ inputs.fail-on }}" ]]; then
           ARGS+=("--fail-on" "${{ inputs.fail-on }}")
         fi
-        if [[ -n "${{ inputs.sanitize-output }}" ]]; then
-          SANITIZE_ARGS=("sanitize" ${{ inputs.paths }} "--output" "${{ inputs.sanitize-output }}")
-          if [[ -n "${{ inputs.policy }}" ]]; then
-            SANITIZE_ARGS+=("--policy" "${{ inputs.policy }}")
-          fi
-          artifact-guard "${SANITIZE_ARGS[@]}"
+        if [[ "${{ inputs.fail-on-uninspected }}" == "true" ]]; then
+          ARGS+=("--fail-on-uninspected")
         fi
+
         artifact-guard "${ARGS[@]}"
         echo "report_path=${REPORT_FILE}" >> "${GITHUB_OUTPUT}"

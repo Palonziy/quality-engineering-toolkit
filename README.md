@@ -23,6 +23,8 @@ Each tool in `tools/` is designed as a standalone product:
 | **API Rate Limit Inspector** | API Reliability & HTTP 429 Forensics | `rate-inspect` | Active (`0.1.0`) | [Palonziy/api-rate-limit-inspector](https://github.com/Palonziy/api-rate-limit-inspector) | [`tools/api-rate-limit-inspector`](tools/api-rate-limit-inspector/README.md) |
 | **API Authorization Regression Tester** | API Security & AuthZ Regression | `authz-check` | Active (`0.1.0`) | [Palonziy/api-authz-regression](https://github.com/Palonziy/api-authz-regression) | [`tools/api-authz-regression`](tools/api-authz-regression/README.md) |
 | **API Consistency Probe** | Distributed Consistency & SLO Testing | `consistency-probe` | Active (`0.1.0`) | [Palonziy/api-consistency-probe](https://github.com/Palonziy/api-consistency-probe) | [`tools/api-consistency-probe`](tools/api-consistency-probe/README.md) |
+| **API Concurrency Invariant Tester** | API Concurrency & Race Condition Verification | `raceguard` | Active (`0.1.0`) | [Palonziy/api-concurrency-invariant-tester](https://github.com/Palonziy/api-concurrency-invariant-tester) | [`tools/api-concurrency-invariant-tester`](tools/api-concurrency-invariant-tester/README.md) |
+| **Test Artifact Privacy Guard** | QA Artifact Security & Privacy Protection | `artifact-guard` | Active (`0.1.0`) | [Palonziy/test-artifact-privacy-guard](https://github.com/Palonziy/test-artifact-privacy-guard) | [`tools/test-artifact-privacy-guard`](tools/test-artifact-privacy-guard/README.md) |
 
 ### Playwright Flake Analyzer (`pw-flake`)
 
@@ -48,6 +50,18 @@ Local-first CLI, TypeScript library, and GitHub Action for verifying API read-af
 
 See the [API Consistency Probe README](tools/api-consistency-probe/README.md) for `init`, policy schemas, GraphQL/search read probes, release baseline comparison, and CI integration.
 
+### API Concurrency Invariant Tester (`raceguard`)
+
+Configuration-driven CLI, TypeScript library, and GitHub Action for verifying business invariants under controlled concurrent HTTP execution—detecting oversold inventory, negative balances, duplicate coupon redemptions, lost updates, and idempotency failures with coordinated release barriers, initial/final state reconciliation, and CI quality gates.
+
+See the [API Concurrency Invariant Tester README](tools/api-concurrency-invariant-tester/README.md) for scenario definitions, safety allowlists, invariants, and CI examples.
+
+### Test Artifact Privacy Guard (`artifact-guard`)
+
+Offline-first, format-aware Rust CLI, library, and GitHub Action that inspects Playwright `.zip` traces, HAR 1.2 captures, Newman/Postman reports, Allure results, JUnit XML, and logs for secrets, credentials, and PII; reports coverage limitations for binary media; enforces CI gates (SARIF 2.1.0, JSON, Markdown, HTML); and produces safe sanitized copies with redaction manifests.
+
+See the [Test Artifact Privacy Guard README](tools/test-artifact-privacy-guard/README.md) for prebuilt binaries, policy configuration, redaction modes, and CI workflows.
+
 ## Repository Layout
 
 ```text
@@ -61,7 +75,9 @@ quality-engineering-toolkit/
 │   ├── playwright-flake-analyzer/   # Standalone product package
 │   ├── api-rate-limit-inspector/    # Standalone product package
 │   ├── api-authz-regression/        # Standalone product package
-│   └── api-consistency-probe/       # Standalone product package
+│   ├── api-consistency-probe/       # Standalone product package
+│   ├── api-concurrency-invariant-tester/ # Standalone product package
+│   └── test-artifact-privacy-guard/ # Standalone product package (Rust)
 └── README.md
 ```
 
