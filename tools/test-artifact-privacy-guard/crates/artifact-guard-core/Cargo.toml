@@ -9,7 +9,7 @@ description = "Core inspection, detection, sanitization, and policy engine for t
 
 [dependencies]
 aho-corasick = "1.1"
-base64 = "0.22"
+base64 = "0.23"
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
