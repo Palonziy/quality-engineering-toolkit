@@ -22,7 +22,7 @@ serde_norway = "0.9"
 sha2 = "0.10"
 tempfile = "3.19"
 thiserror = "2.0"
-toml = "0.8"
+toml = "1.2"
 url = "2.5"
 zip = "9.0"
 
