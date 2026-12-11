@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug in one of the Quality Engineering Toolkit tools
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Affected Tool
+      options:
+        - playwright-flake-analyzer
+        - api-rate-limit-inspector
+        - api-authz-regression
+        - api-consistency-probe
+        - api-concurrency-invariant-tester
+        - test-artifact-privacy-guard
+        - toolkit-root
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: Clear and concise summary of what happened vs. what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: CLI command, config snippet (redacted), and sample input.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "OS, Node/Rust version, tool version"
+    validations:
+      required: true

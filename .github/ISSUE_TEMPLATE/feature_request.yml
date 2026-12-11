@@ -1,0 +1,32 @@
+name: Feature Request
+description: Suggest a new capability or enhancement for a toolkit product
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Target Tool
+      options:
+        - playwright-flake-analyzer
+        - api-rate-limit-inspector
+        - api-authz-regression
+        - api-consistency-probe
+        - api-concurrency-invariant-tester
+        - test-artifact-privacy-guard
+        - new-tool-proposal
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Engineering problem
+      description: What real engineering workflow or gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI UX, configuration, or output format you envision.
+    validations:
+      required: true

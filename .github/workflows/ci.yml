@@ -4,23 +4,14 @@ on:
   push:
     branches: [main]
     paths:
-      - 'tools/playwright-flake-analyzer/**'
-      - 'tools/api-rate-limit-inspector/**'
-      - 'tools/api-authz-regression/**'
-      - 'tools/api-consistency-probe/**'
-      - 'tools/api-concurrency-invariant-tester/**'
-      - 'tools/test-artifact-privacy-guard/**'
+      - 'tools/**'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'tools/playwright-flake-analyzer/**'
-      - 'tools/api-rate-limit-inspector/**'
-      - 'tools/api-authz-regression/**'
-      - 'tools/api-consistency-probe/**'
-      - 'tools/api-concurrency-invariant-tester/**'
-      - 'tools/test-artifact-privacy-guard/**'
+      - 'tools/**'
       - '.github/workflows/ci.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,8 +21,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed tools
+    runs-on: ubuntu-latest
+    outputs:
+      all: ${{ steps.filter.outputs.ci }}
+      playwright_flake: ${{ steps.filter.outputs.playwright_flake }}
+      rate_limit: ${{ steps.filter.outputs.rate_limit }}
+      authz: ${{ steps.filter.outputs.authz }}
+      consistency: ${{ steps.filter.outputs.consistency }}
+      concurrency: ${{ steps.filter.outputs.concurrency }}
+      privacy_guard: ${{ steps.filter.outputs.privacy_guard }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Detect modified paths
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            ci:
+              - '.github/workflows/ci.yml'
+            playwright_flake:
+              - 'tools/playwright-flake-analyzer/**'
+            rate_limit:
+              - 'tools/api-rate-limit-inspector/**'
+            authz:
+              - 'tools/api-authz-regression/**'
+            consistency:
+              - 'tools/api-consistency-probe/**'
+            concurrency:
+              - 'tools/api-concurrency-invariant-tester/**'
+            privacy_guard:
+              - 'tools/test-artifact-privacy-guard/**'
+
   playwright-flake-analyzer:
     name: playwright-flake-analyzer (Node ${{ matrix.node-version }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.playwright_flake == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -69,6 +97,8 @@ jobs:
 
   api-rate-limit-inspector:
     name: api-rate-limit-inspector (Node ${{ matrix.node-version }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.rate_limit == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -106,6 +136,8 @@ jobs:
 
   api-authz-regression:
     name: api-authz-regression (Node ${{ matrix.node-version }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.authz == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -143,6 +175,8 @@ jobs:
 
   api-consistency-probe:
     name: api-consistency-probe (Node ${{ matrix.node-version }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.consistency == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -180,6 +214,8 @@ jobs:
 
   api-concurrency-invariant-tester:
     name: api-concurrency-invariant-tester (Node ${{ matrix.node-version }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.concurrency == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -214,6 +250,8 @@ jobs:
 
   test-artifact-privacy-guard:
     name: test-artifact-privacy-guard (Rust stable)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.privacy_guard == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:

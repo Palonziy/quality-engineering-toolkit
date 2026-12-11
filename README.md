@@ -86,11 +86,14 @@ quality-engineering-toolkit/
 - [Ecosystem & Synchronization Architecture](docs/architecture/ecosystem-architecture.md)
 - [Engineering Standards](docs/engineering-standards/standards.md)
 - [Playwright Flake Analyzer Technical Specification](docs/architecture/playwright-flake-analyzer-plan.md)
+- [Test Artifact Privacy Guard Architecture](tools/test-artifact-privacy-guard/docs/architecture.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
 
 ## Synchronization Model
 
-`quality-engineering-toolkit` is the **Single Source of Truth**. Standalone product repositories (such as `playwright-flake-analyzer`) are downstream distribution mirrors generated from `tools/<product>/` via `git subtree split` with fast-forward-only pushes—never force-pushed and never silently bidirectional. External contributions target this repository (or are cherry-picked back here if opened downstream).
+`quality-engineering-toolkit` is the **Single Source of Truth**. Standalone product repositories (such as `playwright-flake-analyzer` and `test-artifact-privacy-guard`) are downstream distribution mirrors generated from `tools/<product>/` via `git subtree split` with fast-forward-only pushes—never force-pushed and never silently bidirectional. External contributions target this repository (or are cherry-picked back here if opened downstream).
 
 ## License
 
-Individual tools declare their own `LICENSE` file inside their respective `tools/<product>/` directory so each standalone repository remains self-contained.
+This repository is licensed under the [MIT License](LICENSE). Individual tools also carry their own `LICENSE` file inside `tools/<product>/` so each standalone repository remains self-contained.
