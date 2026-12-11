@@ -67,7 +67,7 @@
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
     "eslint": "^10.16.0",
-    "eslint-config-prettier": "^10.1.9",
+    "eslint-config-prettier": "^10.2.0",
     "newman": "^6.2.1",
     "prettier": "^3.10.1",
     "typescript": "^5.9.3",
