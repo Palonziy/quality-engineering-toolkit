@@ -6,6 +6,7 @@ import {
   formatTestLocation,
   sliceForDisplay,
 } from './format-helpers.js';
+import { neutralizeWorkflowCommandLine } from './workflow-commands.js';
 
 export interface TerminalRenderOptions {
   useColor?: boolean;
@@ -217,7 +218,7 @@ export function renderTerminalReport(
       lines.push(
         `${String(index + 1)}. [${String(group.count)}x | flaky:${String(group.flakyCount)} failed:${String(group.failedCount)}] (${group.projects.join(', ')})`,
       );
-      lines.push(`   ${group.signature}`);
+      lines.push(`   Signature: ${group.signature}`);
     });
     if (omittedCount > 0) {
       lines.push(palette.dim(`... and ${String(omittedCount)} more error signature(s).`));
@@ -318,5 +319,5 @@ export function renderTerminalReport(
     }
   }
 
-  return `${lines.join('\n')}\n`;
+  return `${lines.map(neutralizeWorkflowCommandLine).join('\n')}\n`;
 }

@@ -49,12 +49,32 @@ export function inferAuthorizationCategory(context: {
   return 'rbac';
 }
 
+const BREACH_FAILURE_TYPES = new Set<FailureType>([
+  'FAIL_BOLA',
+  'FAIL_BFLA',
+  'FAIL_CROSS_TENANT',
+  'FAIL_AUTHN',
+  'FAIL_UNEXPECTED_ALLOW',
+  'FAIL_FORBIDDEN_FIELD',
+  'FAIL_SOFT_200_HTML',
+]);
+
+/**
+ * Maps a failure to an OWASP API Security Top 10 (2023) category. Only failures that represent
+ * observed unauthorised access or data exposure are tagged; status mismatches, unexpected
+ * denials of a legitimate actor and assertion mismatches are functional failures and get null.
+ */
 export function mapCategoryToOwasp(
   category: AuthorizationCategory,
   failureType: FailureType | null,
+  expectedDecision?: ExpectedDecision,
 ): string | null {
-  if (!failureType) return null;
-  if (failureType === 'FAIL_AUTHN') return 'API2:2023';
+  if (!failureType || !BREACH_FAILURE_TYPES.has(failureType)) return null;
+  if (failureType === 'FAIL_AUTHN') {
+    // A legitimate actor being rejected with 401 is a broken credential, not a vulnerability.
+    return expectedDecision === 'allow' ? null : 'API2:2023';
+  }
+  if (failureType === 'FAIL_SOFT_200_HTML') return 'API2:2023';
   if (failureType === 'FAIL_CROSS_TENANT' || failureType === 'FAIL_BOLA') return 'API1:2023';
   if (failureType === 'FAIL_BFLA') return 'API5:2023';
   if (failureType === 'FAIL_FORBIDDEN_FIELD') return 'API3:2023';

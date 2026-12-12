@@ -5,6 +5,12 @@ export interface ResolvedRolesState {
   roleHierarchy: Map<string, Set<string>>;
   actorEffectiveRoles: Map<string, Set<string>>;
   roleToActors: Map<string, string[]>;
+  /**
+   * For every actor, the inheritance distance of each effective role: 0 for a role assigned
+   * directly to the actor, 1 for a role inherited by a direct role, and so on. A smaller distance
+   * means a more specific role.
+   */
+  actorRoleDistance: Map<string, Map<string, number>>;
 }
 
 /**
@@ -36,7 +42,8 @@ export function resolveRolesAndActors(policy: AuthzPolicyDocument): ResolvedRole
       );
     }
     visiting.add(roleName);
-    const parents = rolesDef[roleName]?.inherits ?? [];
+    const parents =
+      (Object.hasOwn(rolesDef, roleName) ? rolesDef[roleName]?.inherits : undefined) ?? [];
     const resolved = new Set<string>([roleName]);
     for (const parent of parents) {
       if (!allRoleNames.has(parent)) {
@@ -60,6 +67,7 @@ export function resolveRolesAndActors(policy: AuthzPolicyDocument): ResolvedRole
   }
 
   const actorEffectiveRoles = new Map<string, Set<string>>();
+  const actorRoleDistance = new Map<string, Map<string, number>>();
   const roleToActors = new Map<string, string[]>();
   for (const roleName of allRoleNames) {
     roleToActors.set(roleName, []);
@@ -74,6 +82,23 @@ export function resolveRolesAndActors(policy: AuthzPolicyDocument): ResolvedRole
       }
     }
     actorEffectiveRoles.set(actorId, effective);
+
+    const distances = new Map<string, number>();
+    let frontier = [...actor.roles];
+    let depth = 0;
+    while (frontier.length > 0) {
+      const nextFrontier: string[] = [];
+      for (const role of frontier) {
+        if (distances.has(role)) continue;
+        distances.set(role, depth);
+        const parents =
+          (Object.hasOwn(rolesDef, role) ? rolesDef[role]?.inherits : undefined) ?? [];
+        nextFrontier.push(...parents);
+      }
+      frontier = nextFrontier;
+      depth += 1;
+    }
+    actorRoleDistance.set(actorId, distances);
     for (const r of effective) {
       const list = roleToActors.get(r) ?? [];
       list.push(actorId);
@@ -89,5 +114,6 @@ export function resolveRolesAndActors(policy: AuthzPolicyDocument): ResolvedRole
     roleHierarchy,
     actorEffectiveRoles,
     roleToActors,
+    actorRoleDistance,
   };
 }

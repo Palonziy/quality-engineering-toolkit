@@ -2,15 +2,29 @@ export {
   DEFAULT_HISTORY_LIMIT,
   applyAndPersistHistory,
   loadHistoryFile,
+  previewHistoryTrend,
   updateHistoryWithReport,
 } from './analyzer/history.js';
-export type { FlakeHistoryFile } from './analyzer/history.js';
+export type {
+  FlakeHistoryFile,
+  FlakeHistoryTestRecord,
+  HistoryUpdateResult,
+  PersistHistoryOptions,
+} from './analyzer/history.js';
 export {
+  MAX_PR_COMMENT_BODY_BYTES,
   PR_COMMENT_MARKER,
   extractPullRequestNumber,
+  fitMarkdownToLimit,
+  renderPullRequestCommentBody,
   upsertPullRequestComment,
 } from './github/pr-comment.js';
-export type { PrCommentParams, PrCommentResult } from './github/pr-comment.js';
+export type {
+  PrCommentBodyOptions,
+  PrCommentParams,
+  PrCommentResult,
+} from './github/pr-comment.js';
+export { applyPathPrefix, derivePathPrefix, normalizePathPrefix } from './analyzer/path-prefix.js';
 export {
   TOOL_VERSION,
   analyzeNormalizedReport,
@@ -21,10 +35,15 @@ export { classifyTestCase } from './analyzer/classifier.js';
 export { groupErrorsBySignature, normalizeErrorSignature } from './analyzer/error-grouping.js';
 export { DEFAULT_SLOW_LIMIT, calculateMetrics, identifySlowestTests } from './analyzer/metrics.js';
 export { evaluateQualityGate } from './analyzer/quality-gate.js';
+export type { QualityGateContext } from './analyzer/quality-gate.js';
 export { adaptPlaywrightReport } from './adapter/playwright-adapter.js';
-export { validatePlaywrightJsonReport } from './adapter/playwright-schema.js';
+export {
+  MAX_SUITE_NESTING_DEPTH,
+  validatePlaywrightJsonReport,
+} from './adapter/playwright-schema.js';
 export { AnalyzerError, CliUsageError, InputFileError, OutputFileError } from './domain/errors.js';
 export {
+  formatDescriptiveText,
   formatErrorSummary,
   redactSensitiveText,
   sanitizeDisplayText,
@@ -59,9 +78,11 @@ export type { LoadedConfigResult, PwFlakeFileConfig } from './cli/config-loader.
 export { EXIT_CODES } from './cli/exit-codes.js';
 export type { ExitCode } from './cli/exit-codes.js';
 export { runCli } from './cli/program.js';
-export { readJsonFromStdin, readJsonReportFile } from './input/file-reader.js';
+export { decodeJsonBuffer, readJsonFromStdin, readJsonReportFile } from './input/file-reader.js';
 export { validateOutputPath, writeOutputFile } from './input/file-writer.js';
+export type { ProtectedPath, WriteOutputOptions } from './input/file-writer.js';
 export { renderGithubAnnotations } from './reporters/github-annotations-reporter.js';
+export type { GithubAnnotationsOptions } from './reporters/github-annotations-reporter.js';
 export { renderHtmlReport, serializeReportForHtmlScript } from './reporters/html-reporter.js';
 export { renderJsonReport } from './reporters/json-reporter.js';
 export { renderMarkdownReport } from './reporters/markdown-reporter.js';

@@ -25,60 +25,95 @@ jobs:
     name: Detect changed tools
     runs-on: ubuntu-latest
     outputs:
-      all: ${{ steps.filter.outputs.ci }}
-      playwright_flake: ${{ steps.filter.outputs.playwright_flake }}
-      rate_limit: ${{ steps.filter.outputs.rate_limit }}
-      authz: ${{ steps.filter.outputs.authz }}
-      consistency: ${{ steps.filter.outputs.consistency }}
-      concurrency: ${{ steps.filter.outputs.concurrency }}
-      privacy_guard: ${{ steps.filter.outputs.privacy_guard }}
+      node_tools: ${{ steps.plan.outputs.node_tools }}
+      rust: ${{ steps.plan.outputs.rust }}
+      action_smoke: ${{ steps.plan.outputs.action_smoke }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Detect modified paths
-        uses: dorny/paths-filter@v3
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
             ci:
               - '.github/workflows/ci.yml'
-            playwright_flake:
+            playwright-flake-analyzer:
               - 'tools/playwright-flake-analyzer/**'
-            rate_limit:
+            api-rate-limit-inspector:
               - 'tools/api-rate-limit-inspector/**'
-            authz:
+            api-authz-regression:
               - 'tools/api-authz-regression/**'
-            consistency:
+            api-consistency-probe:
               - 'tools/api-consistency-probe/**'
-            concurrency:
+            api-concurrency-invariant-tester:
               - 'tools/api-concurrency-invariant-tester/**'
-            privacy_guard:
+            test-artifact-privacy-guard:
               - 'tools/test-artifact-privacy-guard/**'
 
-  playwright-flake-analyzer:
-    name: playwright-flake-analyzer (Node ${{ matrix.node-version }})
+      # Every tool is verified on manual dispatch and whenever this workflow changes;
+      # otherwise only the tools whose directory changed.
+      - name: Plan jobs
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES: ${{ steps.filter.outputs.changes }}
+        run: |
+          all_node='["playwright-flake-analyzer","api-rate-limit-inspector","api-authz-regression","api-consistency-probe","api-concurrency-invariant-tester"]'
+          smoke_capable='["playwright-flake-analyzer","api-rate-limit-inspector"]'
+          changes="${CHANGES:-[]}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || jq -e 'index("ci") != null' <<<"$changes" >/dev/null; then
+            node_tools="$all_node"
+            rust=true
+          else
+            node_tools=$(jq -c --argjson all "$all_node" '[.[] | select(. as $name | $all | index($name) != null)]' <<<"$changes")
+            rust=$(jq -r 'index("test-artifact-privacy-guard") != null' <<<"$changes")
+          fi
+          action_smoke=$(jq -c --argjson capable "$smoke_capable" '[.[] | select(. as $name | $capable | index($name) != null)]' <<<"$node_tools")
+          {
+            echo "node_tools=$node_tools"
+            echo "rust=$rust"
+            echo "action_smoke=$action_smoke"
+          } >> "$GITHUB_OUTPUT"
+          echo "Node tools: $node_tools | Rust: $rust | Action smoke: $action_smoke"
+
+  node-tools:
+    name: ${{ matrix.tool }} (Node ${{ matrix.node-version }}, ${{ matrix.os }})
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.playwright_flake == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.node_tools != '[]'
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: tools/playwright-flake-analyzer
+        working-directory: tools/${{ matrix.tool }}
     strategy:
       fail-fast: false
       matrix:
+        tool: ${{ fromJson(needs.changes.outputs.node_tools) }}
         node-version: ['22', '24', '26']
+        os: [ubuntu-latest, windows-latest]
+        exclude:
+          # Windows is covered once per tool on the active LTS line.
+          - os: windows-latest
+            node-version: '22'
+          - os: windows-latest
+            node-version: '26'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
-          cache-dependency-path: tools/playwright-flake-analyzer/package-lock.json
+          cache-dependency-path: tools/${{ matrix.tool }}/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -86,7 +121,7 @@ jobs:
       - name: Verify formatting, lint, typecheck, build, and tests
         run: npm run verify
 
-      - name: Run tests with coverage
+      - name: Run tests with coverage thresholds
         run: npm run test:coverage
 
       - name: Validate npm package contents
@@ -95,179 +130,28 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
-  api-rate-limit-inspector:
-    name: api-rate-limit-inspector (Node ${{ matrix.node-version }})
+  rust-quality:
+    name: test-artifact-privacy-guard (lint, Rust stable)
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.rate_limit == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tools/api-rate-limit-inspector
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['22', '24', '26']
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: tools/api-rate-limit-inspector/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify formatting, lint, typecheck, build, and tests
-        run: npm run verify
-
-      - name: Run tests with coverage
-        run: npm run test:coverage
-
-      - name: Validate npm package contents
-        run: npm pack --dry-run
-
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-  api-authz-regression:
-    name: api-authz-regression (Node ${{ matrix.node-version }})
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.authz == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tools/api-authz-regression
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['22', '24', '26']
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: tools/api-authz-regression/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify formatting, lint, typecheck, build, and tests
-        run: npm run verify
-
-      - name: Run tests with coverage
-        run: npm run test:coverage
-
-      - name: Validate npm package contents
-        run: npm pack --dry-run
-
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-  api-consistency-probe:
-    name: api-consistency-probe (Node ${{ matrix.node-version }})
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.consistency == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tools/api-consistency-probe
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['22', '24', '26']
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: tools/api-consistency-probe/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify formatting, lint, typecheck, build, and tests
-        run: npm run verify
-
-      - name: Run tests with coverage
-        run: npm run test:coverage
-
-      - name: Validate npm package contents
-        run: npm pack --dry-run
-
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-  api-concurrency-invariant-tester:
-    name: api-concurrency-invariant-tester (Node ${{ matrix.node-version }})
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.concurrency == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tools/api-concurrency-invariant-tester
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['22', '24']
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: tools/api-concurrency-invariant-tester/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify lint, typecheck, build, and tests
-        run: npm run verify
-
-      - name: Validate npm package contents
-        run: npm pack --dry-run
-
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-  test-artifact-privacy-guard:
-    name: test-artifact-privacy-guard (Rust stable)
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.all == 'true' || needs.changes.outputs.privacy_guard == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: tools/test-artifact-privacy-guard
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/test-artifact-privacy-guard -> target
 
@@ -275,10 +159,114 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check benchmarks
-        run: cargo check --benches
+        run: cargo check --benches --locked
+
+  rust-test:
+    name: test-artifact-privacy-guard (tests, ${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: tools/test-artifact-privacy-guard
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mirrors the platforms the release workflow ships binaries for.
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/test-artifact-privacy-guard -> target
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets --locked
+
+  rust-msrv:
+    name: test-artifact-privacy-guard (MSRV 1.88.0)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/test-artifact-privacy-guard
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust 1.88.0
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/test-artifact-privacy-guard -> target
+
+      # rust-toolchain.toml pins `stable`, so the MSRV toolchain is selected explicitly.
+      - name: Check workspace builds on the declared rust-version
+        run: cargo +1.88.0 check --workspace --locked
+
+  rust-audit:
+    name: test-artifact-privacy-guard (dependency advisories)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/test-artifact-privacy-guard
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/test-artifact-privacy-guard -> target
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit Cargo.lock against the RustSec advisory database
+        run: cargo audit
+
+  ci-ok:
+    name: Toolkit CI result
+    needs: [changes, node-tools, rust-quality, rust-test, rust-msrv, rust-audit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      # Single stable check name for branch protection: skipped jobs are fine,
+      # failed or cancelled ones are not.
+      - name: Fail when any required job failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) exit 1 ;;
+          esac

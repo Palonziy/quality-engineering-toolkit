@@ -46,7 +46,7 @@ describe('CLI behavior and exit codes', () => {
 
     const verRes = await invokeInMemory(['--version']);
     expect(verRes.exitCode).toBe(EXIT_CODES.SUCCESS);
-    expect(verRes.stdout.trim()).toBe('0.1.1');
+    expect(verRes.stdout.trim()).toBe('0.1.2');
   });
 
   it('analyzes genuine Playwright report in terminal, JSON, and Markdown formats with --quiet and --project filters', async () => {
@@ -111,7 +111,7 @@ describe('CLI behavior and exit codes', () => {
     const defaultCmdRes = await invokeInMemory([fixturePath, '--format', 'json']);
     expect(defaultCmdRes.exitCode).toBe(EXIT_CODES.SUCCESS);
     expect((JSON.parse(defaultCmdRes.stdout) as { schemaVersion: string }).schemaVersion).toBe(
-      '1.1.0',
+      '1.2.0',
     );
   });
 
@@ -158,7 +158,7 @@ describe('CLI behavior and exit codes', () => {
     ]);
     expect(run2.exitCode).toBe(EXIT_CODES.SUCCESS);
     expect(run2.stdout).toContain('## Chronic Flaky Tests (History)');
-    expect(run2.stdout).toContain('(2 recorded run(s))');
+    expect(run2.stdout).toContain('(1 recorded run(s))');
   });
 
   it('enforces quality gates, exits with code 2, and prints gate failures to stderr when --output is set', async () => {
@@ -255,7 +255,7 @@ describe('CLI behavior and exit codes', () => {
       schemaVersion: string;
       metrics: { totalLogicalTests: number };
     };
-    expect(parsed.schemaVersion).toBe('1.1.0');
+    expect(parsed.schemaVersion).toBe('1.2.0');
     expect(parsed.metrics.totalLogicalTests).toBe(18);
 
     // Exit 0 via stdin "-"

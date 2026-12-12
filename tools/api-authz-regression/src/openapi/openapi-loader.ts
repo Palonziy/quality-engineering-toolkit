@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { dereference, validate } from '@scalar/openapi-parser';
 import yaml from 'yaml';
@@ -121,42 +122,92 @@ function resolvePointerInDoc(doc: unknown, jsonPointer: string): unknown {
   return cur;
 }
 
-function bundleSafeLocalFileRefs(
-  root: unknown,
-  baseDir: string,
-  depth = 0,
-  fileCache: Map<string, unknown> = new Map(),
-): unknown {
-  if (depth > 8) {
-    throw new InputFileError('Exceeded maximum OpenAPI local $ref resolution depth (8).');
+const MAX_BUNDLED_NODES = 400_000;
+
+interface BundleContext {
+  /** Directory of the root specification; every referenced file must live inside it. */
+  rootDir: string;
+  fileCache: Map<string, unknown>;
+  referencedFiles: Set<string>;
+  remainingNodes: number;
+}
+
+function realPathOrSelf(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
   }
-  if (!root || typeof root !== 'object') return root;
-  if (Array.isArray(root)) {
-    return root.map((el) => bundleSafeLocalFileRefs(el, baseDir, depth, fileCache));
+}
+
+function isInsideDirectory(candidate: string, directory: string): boolean {
+  const rel = path.relative(directory, candidate);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Inlines `$ref`s that point into sibling files. Internal `#/...` pointers found inside a
+ * referenced file are resolved against *that* file (not the root document), relative file refs
+ * are resolved against the referencing file's directory, and reference cycles are cut with an
+ * empty schema. `#/...` pointers of the root document are left for the OpenAPI parser.
+ */
+function inlineLocalFileRefs(
+  node: unknown,
+  ctx: BundleContext,
+  fileDir: string,
+  currentFile: string | null,
+  currentDoc: unknown,
+  stack: readonly string[],
+): unknown {
+  if (!node || typeof node !== 'object') return node;
+  ctx.remainingNodes -= 1;
+  if (ctx.remainingNodes < 0) {
+    throw new InputFileError(
+      `OpenAPI local $ref bundling exceeded ${String(MAX_BUNDLED_NODES)} nodes; flatten the specification or reduce cross-file references.`,
+    );
+  }
+  if (Array.isArray(node)) {
+    return node.map((el) => inlineLocalFileRefs(el, ctx, fileDir, currentFile, currentDoc, stack));
   }
 
-  const rec = root as Record<string, unknown>;
+  const rec = node as Record<string, unknown>;
   if (typeof rec['$ref'] === 'string') {
     const ref = rec['$ref'].trim();
-    if (!ref.startsWith('#')) {
-      if (/^(?:https?:|file:|\/\/)/i.test(ref) || path.isAbsolute(ref.split('#')[0] ?? '')) {
+    if (ref.startsWith('#')) {
+      if (currentFile !== null) {
+        const key = `${currentFile}${ref}`;
+        if (stack.includes(key)) return {};
+        const target = resolvePointerInDoc(currentDoc, ref);
+        if (target === undefined) {
+          throw new InputFileError(
+            `Unresolvable OpenAPI $ref "${ref}" inside "${path.basename(currentFile)}".`,
+          );
+        }
+        return inlineLocalFileRefs(target, ctx, fileDir, currentFile, currentDoc, [...stack, key]);
+      }
+    } else {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(ref) || path.isAbsolute(ref.split('#')[0] ?? '')) {
         throw new InputFileError(
           `Disallowed external OpenAPI $ref "${ref}". Only local internal "#/" or relative sibling file $ref pointers are supported.`,
         );
       }
-      const [relFile, hashPart] = ref.split('#');
+      const hashIdx = ref.indexOf('#');
+      const relFile = hashIdx === -1 ? ref : ref.slice(0, hashIdx);
+      const pointer = hashIdx === -1 ? '#' : ref.slice(hashIdx);
       if (!relFile || relFile.includes('\0')) {
         throw new InputFileError(`Invalid local OpenAPI $ref "${ref}".`);
       }
-      const resolvedFile = path.resolve(baseDir, relFile);
-      const normalizedRoot = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
-      if (!resolvedFile.startsWith(normalizedRoot) && resolvedFile !== baseDir) {
+      const resolvedFile = path.resolve(fileDir, relFile);
+      if (
+        !isInsideDirectory(resolvedFile, ctx.rootDir) ||
+        !isInsideDirectory(realPathOrSelf(resolvedFile), realPathOrSelf(ctx.rootDir))
+      ) {
         throw new InputFileError(
           `Disallowed parent-directory OpenAPI $ref "${ref}" escaping spec directory.`,
         );
       }
-      let targetDoc = fileCache.get(resolvedFile);
-      if (!targetDoc) {
+      let targetDoc = ctx.fileCache.get(resolvedFile);
+      if (targetDoc === undefined) {
         const loaded = readBoundedTextFile(resolvedFile, 'OpenAPI $ref', DEFAULT_OPENAPI_MAX_BYTES);
         try {
           targetDoc = yaml.parse(loaded.content, { maxAliasCount: 100 });
@@ -165,29 +216,44 @@ function bundleSafeLocalFileRefs(
             `Malformed YAML/JSON in referenced OpenAPI file "${relFile}": ${(err as Error).message}`,
           );
         }
-        fileCache.set(resolvedFile, targetDoc);
+        ctx.fileCache.set(resolvedFile, targetDoc);
+        ctx.referencedFiles.add(resolvedFile);
       }
-      const pointer = hashPart ? `#${hashPart}` : '#';
+      const key = `${resolvedFile}${pointer}`;
+      if (stack.includes(key)) return {};
       const resolvedTarget = resolvePointerInDoc(targetDoc, pointer);
       if (resolvedTarget === undefined) {
         throw new InputFileError(`Unresolvable local OpenAPI $ref "${ref}".`);
       }
-      const cloned = structuredClone(resolvedTarget);
-      return bundleSafeLocalFileRefs(cloned, path.dirname(resolvedFile), depth + 1, fileCache);
+      return inlineLocalFileRefs(
+        resolvedTarget,
+        ctx,
+        path.dirname(resolvedFile),
+        resolvedFile,
+        targetDoc,
+        [...stack, key],
+      );
     }
   }
 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    out[k] = bundleSafeLocalFileRefs(v, baseDir, depth, fileCache);
+    out[k] = inlineLocalFileRefs(v, ctx, fileDir, currentFile, currentDoc, stack);
   }
   return out;
+}
+
+function extractSwagger2BasePath(rawBasePath: unknown): string | null {
+  if (typeof rawBasePath !== 'string') return null;
+  const clean = rawBasePath.trim().replace(/\/+$/, '');
+  if (!clean || clean === '/') return null;
+  return clean.startsWith('/') ? clean : `/${clean}`;
 }
 
 export async function parseOpenApiContent(
   rawText: string,
   sourceLabel: string,
-  options: { localBaseDir?: string } = {},
+  options: { localBaseDir?: string; referencedFiles?: Set<string> } = {},
 ): Promise<OpenApiOperationIndex> {
   let rawDoc: unknown;
   try {
@@ -203,7 +269,19 @@ export async function parseOpenApiContent(
   }
 
   const normalizedDoc = options.localBaseDir
-    ? bundleSafeLocalFileRefs(rawDoc, options.localBaseDir)
+    ? inlineLocalFileRefs(
+        rawDoc,
+        {
+          rootDir: options.localBaseDir,
+          fileCache: new Map<string, unknown>(),
+          referencedFiles: options.referencedFiles ?? new Set<string>(),
+          remainingNodes: MAX_BUNDLED_NODES,
+        },
+        options.localBaseDir,
+        null,
+        rawDoc,
+        [],
+      )
     : rawDoc;
   if (!isRecord(normalizedDoc)) {
     throw new InputFileError(`Invalid OpenAPI ${sourceLabel}: expected a top-level object.`);
@@ -243,13 +321,22 @@ export async function parseOpenApiContent(
 
   const schemes: Record<string, OpenApiSecuritySchemeInfo> = {};
   const components = isRecord(spec['components']) ? spec['components'] : null;
+  const isSwagger2 = typeof spec['swagger'] === 'string' && spec['swagger'].startsWith('2');
+  // OpenAPI 3.x: components.securitySchemes; Swagger 2.0: top-level securityDefinitions.
   const rawSchemes =
-    components && isRecord(components['securitySchemes']) ? components['securitySchemes'] : null;
+    components && isRecord(components['securitySchemes'])
+      ? components['securitySchemes']
+      : isRecord(spec['securityDefinitions'])
+        ? spec['securityDefinitions']
+        : null;
   if (rawSchemes) {
     for (const [name, def] of Object.entries(rawSchemes)) {
       if (!isRecord(def)) continue;
-      const schemeType = typeof def['type'] === 'string' ? def['type'] : 'unknown';
+      const rawType = typeof def['type'] === 'string' ? def['type'] : 'unknown';
+      // Swagger 2.0 "basic" is the equivalent of OpenAPI 3 http/basic.
+      const schemeType = isSwagger2 && rawType === 'basic' ? 'http' : rawType;
       const entry: OpenApiSecuritySchemeInfo = { name, type: schemeType };
+      if (isSwagger2 && rawType === 'basic') entry.scheme = 'basic';
       if (typeof def['scheme'] === 'string') entry.scheme = def['scheme'];
       if (typeof def['in'] === 'string') entry.in = def['in'];
       if (typeof def['name'] === 'string') entry.headerOrQueryName = def['name'];
@@ -350,7 +437,9 @@ export async function parseOpenApiContent(
     );
   }
 
-  const serverBasePath = extractServerBasePath(spec['servers']);
+  const serverBasePath = isSwagger2
+    ? extractSwagger2BasePath(spec['basePath'])
+    : extractServerBasePath(spec['servers']);
 
   return {
     specVersion,
@@ -368,14 +457,19 @@ export async function loadOpenApiFile(rawPath: string): Promise<{
   resolvedPath: string;
   fileName: string;
   index: OpenApiOperationIndex;
+  /** Absolute paths of sibling files pulled in through relative $ref pointers. */
+  referencedPaths: string[];
 }> {
   const loaded = readBoundedTextFile(rawPath, 'OpenAPI', DEFAULT_OPENAPI_MAX_BYTES);
+  const referencedFiles = new Set<string>();
   const index = await parseOpenApiContent(loaded.content, `"${rawPath}"`, {
     localBaseDir: path.dirname(loaded.resolvedPath),
+    referencedFiles,
   });
   return {
     resolvedPath: loaded.resolvedPath,
     fileName: loaded.fileName,
     index,
+    referencedPaths: Array.from(referencedFiles),
   };
 }

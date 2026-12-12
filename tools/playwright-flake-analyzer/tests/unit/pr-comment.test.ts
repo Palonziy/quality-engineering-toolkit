@@ -46,11 +46,21 @@ describe('pr-comment helper', () => {
         method,
         ...(typeof init?.body === 'string' ? { body: init.body } : {}),
       });
+      if (method === 'GET' && url.endsWith('/user')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ login: 'github-actions[bot]' }), { status: 200 }),
+        );
+      }
       if (method === 'GET') {
         return Promise.resolve(
-          new Response(JSON.stringify([{ id: 10, body: 'unrelated comment' }]), {
-            status: 200,
-          }),
+          new Response(
+            JSON.stringify([
+              { id: 10, body: 'unrelated comment', user: { login: 'other', type: 'User' } },
+            ]),
+            {
+              status: 200,
+            },
+          ),
         );
       }
       return Promise.resolve(new Response(JSON.stringify({ id: 99 }), { status: 201 }));
@@ -65,8 +75,9 @@ describe('pr-comment helper', () => {
     });
 
     expect(result).toEqual({ action: 'created', commentId: 99 });
-    expect(calls[1]?.method).toBe('POST');
-    expect(calls[1]?.body).toContain(PR_COMMENT_MARKER);
+    const postCall = calls.find((c) => c.method === 'POST');
+    expect(postCall).toBeDefined();
+    expect(postCall?.body).toContain(PR_COMMENT_MARKER);
   });
 
   it('updates an existing sticky PR comment in place when marker is found', async () => {
@@ -75,11 +86,25 @@ describe('pr-comment helper', () => {
       const url = resolveInputUrl(input);
       const method = init?.method ?? 'GET';
       calls.push({ url, method });
+      if (method === 'GET' && url.endsWith('/user')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ login: 'github-actions[bot]' }), { status: 200 }),
+        );
+      }
       if (method === 'GET') {
         return Promise.resolve(
-          new Response(JSON.stringify([{ id: 55, body: `${PR_COMMENT_MARKER}\nold body` }]), {
-            status: 200,
-          }),
+          new Response(
+            JSON.stringify([
+              {
+                id: 55,
+                body: `${PR_COMMENT_MARKER}\nold body`,
+                user: { login: 'github-actions[bot]', type: 'Bot' },
+              },
+            ]),
+            {
+              status: 200,
+            },
+          ),
         );
       }
       return Promise.resolve(new Response(JSON.stringify({ id: 55 }), { status: 200 }));
@@ -94,7 +119,7 @@ describe('pr-comment helper', () => {
     });
 
     expect(result).toEqual({ action: 'updated', commentId: 55 });
-    expect(calls[1]?.method).toBe('PATCH');
-    expect(calls[1]?.url).toContain('/issues/comments/55');
+    const patchCall = calls.find((c) => c.method === 'PATCH');
+    expect(patchCall?.url).toContain('/issues/comments/55');
   });
 });

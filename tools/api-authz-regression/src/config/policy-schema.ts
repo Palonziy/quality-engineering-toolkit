@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { describeJsonPathProblem } from '../runner/json-path.js';
 import { looksLikeLiteralSecret } from '../security/redaction.js';
 
 const EnvVarNameSchema = z
@@ -15,6 +16,17 @@ const NonSecretStringSchema = z
   .refine((val) => !looksLikeLiteralSecret(val), {
     error:
       'Detected a literal secret/JWT/token pattern inside policy YAML. Supply credentials exclusively via environment variables (tokenEnv / keyEnv).',
+  });
+
+/** JSONPath subset; unsupported syntax is rejected here instead of silently never matching. */
+const JsonPathSchema = z
+  .string()
+  .min(1)
+  .superRefine((val, ctx) => {
+    const problem = describeJsonPathProblem(val);
+    if (problem) {
+      ctx.addIssue({ code: 'custom', message: problem });
+    }
   });
 
 export const AllowedEnvironmentSchema = z.enum([
@@ -79,7 +91,7 @@ const ActorAuthSchema = z.discriminatedUnion('type', [
       method: HttpVerbSchema.optional(),
       headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
       body: z.unknown().optional(),
-      tokenJsonPath: z.string().min(1).optional(),
+      tokenJsonPath: JsonPathSchema.optional(),
       headerName: z.string().min(1).optional(),
       tokenPrefix: z.string().optional(),
       captureCookies: z.boolean().optional(),
@@ -139,12 +151,12 @@ const PolicyAssertionsSchema = z
   .object({
     contentType: z.string().min(1).optional(),
     rejectHtmlOnAllow: z.boolean().optional(),
-    forbiddenResponseFields: z.array(z.string().min(1)).optional(),
+    forbiddenResponseFields: z.array(JsonPathSchema).optional(),
     jsonEquals: z
       .array(
         z
           .object({
-            path: z.string().min(1),
+            path: JsonPathSchema,
             value: z.unknown(),
           })
           .strict(),
@@ -176,6 +188,33 @@ const PolicyRuleSchema = z
         message: `Policy rule "${rule.id}" must specify at least one of "actors" or "roles".`,
       });
     }
+    // Cross-check: the expected statuses must be able to express the expected decision.
+    if (rule.expected === 'deny') {
+      const granting = rule.expectedStatus.filter((code) => code >= 200 && code < 300);
+      if (granting.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['expectedStatus'],
+          message: `Policy rule "${rule.id}" expects "deny" but lists success status(es) [${granting.join(', ')}] in expectedStatus; a 2xx answer is access, not a denial.`,
+        });
+      }
+    } else {
+      const denying = rule.expectedStatus.filter((code) => code === 401 || code === 403);
+      if (denying.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['expectedStatus'],
+          message: `Policy rule "${rule.id}" expects "allow" but lists denial status(es) [${denying.join(', ')}] in expectedStatus.`,
+        });
+      }
+      if (!rule.expectedStatus.some((code) => code >= 200 && code < 400)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['expectedStatus'],
+          message: `Policy rule "${rule.id}" expects "allow" but expectedStatus contains no 2xx/3xx status.`,
+        });
+      }
+    }
   });
 
 const TlsConfigSchema = z
@@ -198,7 +237,7 @@ const LifecycleStepSchema = z
     query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
     body: z.unknown().optional(),
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).optional(),
-    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+    extract: z.record(EnvVarNameSchema, JsonPathSchema).optional(),
   })
   .strict()
   .superRefine((step, ctx) => {
@@ -228,6 +267,7 @@ const SafetyConfigSchema = z
       .max(20 * 1024 * 1024)
       .default(1048576),
     tls: TlsConfigSchema.optional(),
+    nonProductionHostOverrides: z.array(z.string().min(1)).optional(),
   })
   .strict();
 
@@ -247,6 +287,23 @@ export const RawPolicyDocumentSchema = z
     actors: z.record(z.string().min(1), ActorDefinitionSchema),
     resources: z.record(z.string().min(1), ResourceDefinitionSchema).default({}),
     policies: z.array(PolicyRuleSchema).default([]),
+    setup: z.array(LifecycleStepSchema).optional(),
+    teardown: z.array(LifecycleStepSchema).optional(),
+  })
+  .strict();
+
+/**
+ * Schema for files pulled in through `includes`. Fragments may only contribute mergeable
+ * collections; anything else (typos such as "polices", "safety", "target", nested "includes")
+ * is rejected instead of being silently ignored.
+ */
+export const PolicyFragmentSchema = z
+  .object({
+    version: z.literal(1).optional(),
+    roles: z.record(z.string().min(1), RoleDefinitionSchema).optional(),
+    actors: z.record(z.string().min(1), ActorDefinitionSchema).optional(),
+    resources: z.record(z.string().min(1), ResourceDefinitionSchema).optional(),
+    policies: z.array(PolicyRuleSchema).optional(),
     setup: z.array(LifecycleStepSchema).optional(),
     teardown: z.array(LifecycleStepSchema).optional(),
   })

@@ -81,6 +81,7 @@ const ProjectConfigSchema = z.object({
 export const PlaywrightJsonReportSchema = z.object({
   config: z
     .object({
+      rootDir: z.string().nullish(),
       projects: z.array(ProjectConfigSchema).nullish(),
     })
     .nullish(),
@@ -104,12 +105,62 @@ export type RawPlaywrightTest = z.infer<typeof TestSchema>;
 export type RawPlaywrightTestResult = z.infer<typeof ResultSchema>;
 export type RawPlaywrightError = z.infer<typeof TestErrorSchema>;
 
+/** Deepest `suites` nesting accepted. Real Playwright reports nest a handful of levels. */
+export const MAX_SUITE_NESTING_DEPTH = 100;
+
+/**
+ * Walks `suites` iteratively and rejects reports nested deeper than the supported limit, so
+ * the recursive schema and adapter can never exhaust the call stack on crafted input.
+ */
+export function assertSuiteNestingWithinLimit(rawData: unknown): void {
+  if (rawData === null || typeof rawData !== 'object') {
+    return;
+  }
+  const topSuites = (rawData as { suites?: unknown }).suites;
+  if (!Array.isArray(topSuites)) {
+    return;
+  }
+  const pending: Array<{ node: unknown; depth: number }> = topSuites.map((node: unknown) => ({
+    node,
+    depth: 1,
+  }));
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || current.node === null || typeof current.node !== 'object') {
+      continue;
+    }
+    if (current.depth > MAX_SUITE_NESTING_DEPTH) {
+      throw new InputFileError(
+        `Unsupported Playwright JSON report structure: suites are nested deeper than ${String(MAX_SUITE_NESTING_DEPTH)} levels.`,
+      );
+    }
+    const children = (current.node as { suites?: unknown }).suites;
+    if (Array.isArray(children)) {
+      for (const child of children as unknown[]) {
+        pending.push({ node: child, depth: current.depth + 1 });
+      }
+    }
+  }
+}
+
+/**
+ * Depth-checked, stack-safe wrapper around the report schema. Returns `null` when the data
+ * does not have the Playwright JSON report shape.
+ */
+export function tryParsePlaywrightJsonReport(rawData: unknown): RawPlaywrightReport | null {
+  assertSuiteNestingWithinLimit(rawData);
+  const parsed = PlaywrightJsonReportSchema.safeParse(rawData);
+  return parsed.success ? parsed.data : null;
+}
+
 export function validatePlaywrightJsonReport(rawData: unknown): RawPlaywrightReport {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) {
     throw new InputFileError(
       'Unsupported report structure: expected a Playwright JSON report object at top level.',
     );
   }
+
+  assertSuiteNestingWithinLimit(rawData);
 
   const parsed = PlaywrightJsonReportSchema.safeParse(rawData);
   if (!parsed.success) {

@@ -13,6 +13,7 @@ const CliConfigSchema = z
     failOnRegression: z.boolean().optional(),
     failOnUncoveredOperations: z.boolean().optional(),
     failOnError: z.boolean().optional(),
+    allowUnmatchedRules: z.boolean().optional(),
     maxDisplay: z.number().int().min(0).max(1_000_000).optional(),
     redact: z.boolean().optional(),
     color: z.boolean().optional(),
@@ -84,7 +85,8 @@ export function loadCliConfig(
 
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(rawText);
+    // Tolerate a UTF-8 byte-order mark (Windows PowerShell 5.1 writes one by default).
+    parsedJson = JSON.parse(rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText);
   } catch (err) {
     throw new InputFileError(
       `Invalid JSON in config file "${targetPath}": ${(err as Error).message}`,

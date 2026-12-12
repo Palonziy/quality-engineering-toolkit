@@ -64,6 +64,7 @@ export interface ParsedRateLimitMetadata {
   resetRaw?: string;
   resetKind?: 'delta_seconds' | 'epoch_seconds' | 'epoch_ms' | 'duration_string';
   resetSecondsEstimate?: number | null;
+  resetReference?: 'response_date' | 'request_timestamp' | 'run_boundary' | 'none';
   windowSeconds?: number;
   policyName?: string;
   resource?: string;
@@ -86,7 +87,10 @@ export interface RateLimitQuotaSummaryEntry {
 }
 
 export interface NormalizedExecution {
+  /** Dense 0-based position among the executions that were accepted by the adapter. */
   executionIndex: number;
+  /** 0-based position of the entry in the source report array (may have gaps). */
+  sourceIndex?: number;
   iteration: number;
   cursorPosition: number | null;
   itemId: string;

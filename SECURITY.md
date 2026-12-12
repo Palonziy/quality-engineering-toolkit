@@ -18,9 +18,13 @@ Include:
 
 We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
+If the advisory form is unavailable, open a public issue that says only that you have a security report to share (no technical details) and a maintainer will arrange a private channel.
+
 ## Security Principles Across Toolkit Products
 
 - Local-first execution with zero hidden telemetry.
 - Explicit host allowlisting and bounded concurrency for network-facing tools.
 - Safe archive/parser resource limits and non-destructive defaults for artifact inspection tools.
-- Secret redaction in reports, logs, and manifests.
+- Secret redaction in reports, logs, and manifests. Automated redaction is best-effort; treat generated reports as sensitive until reviewed.
+- Quality gates fail closed: a run that inspected or executed nothing is reported as a failure, not a pass.
+- Workflows and composite actions pin third-party actions to full commit SHAs and pass untrusted inputs through environment variables, never through inline shell interpolation.

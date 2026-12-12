@@ -4,18 +4,21 @@ import {
   resolveEnvPlaceholders,
   type EnvResolutionContext,
 } from '../config/env-resolver.js';
-import { CliUsageError } from '../domain/errors.js';
+import { CliUsageError, ExecutionError } from '../domain/errors.js';
 import type { ActorDefinition, AuthzPolicyDocument, ResolvedTestCase } from '../domain/types.js';
-import { getJsonPathValues } from '../runner/assertions.js';
+import { getJsonPathValues } from '../runner/json-path.js';
 import {
   dispatchPinnedHttpRequest,
   loadTlsRequestOptions,
   type TlsRequestOptions,
 } from '../runner/http-client.js';
 import {
+  formatSafeErrorSummary,
   looksLikeLiteralSecret,
   redactSensitiveText,
   SENSITIVE_HEADER_NAMES,
+  shellQuote,
+  shellQuoteTemplate,
 } from '../security/redaction.js';
 import {
   assertUrlSafetyPreFlight,
@@ -26,6 +29,14 @@ export interface ResolvedActorMaterial {
   headers: Record<string, string>;
   queryParams: Record<string, string>;
   secretValues: string[];
+  /** When the credential was obtained (dynamic auth only). */
+  issuedAtMs?: number;
+  /** When the credential stops being valid, if the provider said so (OAuth2 expires_in). */
+  expiresAtMs?: number;
+}
+
+export function isDynamicAuth(auth: ActorDefinition['auth']): boolean {
+  return auth.type === 'oauth2ClientCredentials' || auth.type === 'login';
 }
 
 function resolveAnyPlaceholders(
@@ -156,6 +167,228 @@ export function resolveAllActorSecrets(
   return map;
 }
 
+async function dispatchAuthRequest(
+  label: string,
+  request: Parameters<typeof dispatchPinnedHttpRequest>[0],
+  secrets: string[],
+): ReturnType<typeof dispatchPinnedHttpRequest> {
+  try {
+    return await dispatchPinnedHttpRequest(request);
+  } catch (err) {
+    throw new ExecutionError(
+      `${label} could not be completed: ${formatSafeErrorSummary((err as Error).message, true, secrets)}.`,
+    );
+  }
+}
+
+/**
+ * Obtains fresh credentials for one dynamic-auth actor (OAuth2 client_credentials or login).
+ * Runtime failures (endpoint unreachable, non-2xx, unusable response) raise ExecutionError.
+ */
+export async function acquireDynamicActorMaterial(
+  actorId: string,
+  actor: ActorDefinition,
+  policy: AuthzPolicyDocument,
+  env: Record<string, string | undefined> = process.env,
+  tlsOptions: TlsRequestOptions = loadTlsRequestOptions(policy.safety.tls),
+): Promise<ResolvedActorMaterial> {
+  const auth = actor.auth;
+  const issuedAtMs = Date.now();
+
+  if (auth.type === 'oauth2ClientCredentials') {
+    assertUrlSafetyPreFlight(
+      auth.tokenUrl,
+      policy.safety,
+      policy.target.environment,
+      `actors.${actorId}.auth.tokenUrl`,
+    );
+    const clientId = requireEnvVarValue(auth.clientIdEnv, env);
+    const clientSecret = requireEnvVarValue(auth.clientSecretEnv, env);
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: clientId,
+      client_secret: clientSecret,
+    });
+    if (auth.scope) form.set('scope', auth.scope);
+    if (auth.audience) form.set('audience', auth.audience);
+
+    const urlObj = new URL(auth.tokenUrl);
+    const label = `OAuth2 token request for actor "${actorId}"`;
+    let pinned;
+    try {
+      pinned = await verifyTargetAddressPreConnect(
+        urlObj.toString(),
+        policy.safety,
+        policy.target.environment,
+      );
+    } catch (err) {
+      throw new ExecutionError(`${label} was blocked: ${(err as Error).message}`);
+    }
+    const res = await dispatchAuthRequest(
+      label,
+      {
+        url: urlObj,
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+        timeoutMs: policy.safety.timeoutMs,
+        maxResponseBytes: policy.safety.maxResponseBytes,
+        pinnedAddress: pinned,
+        tlsOptions,
+      },
+      [clientSecret],
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw new ExecutionError(`${label} failed with HTTP ${String(res.status)}.`);
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(res.bodyText);
+    } catch {
+      throw new ExecutionError(`OAuth2 token response for actor "${actorId}" was not valid JSON.`);
+    }
+    const tokenLookup = getJsonPathValues(parsedJson, 'access_token');
+    const tokenVal = tokenLookup.values.find((v) => typeof v === 'string' && v.length > 0);
+    if (typeof tokenVal !== 'string') {
+      throw new ExecutionError(
+        `OAuth2 token response for actor "${actorId}" omitted string "access_token".`,
+      );
+    }
+    const expiresIn = getJsonPathValues(parsedJson, 'expires_in').values[0];
+    const expiresInSec =
+      typeof expiresIn === 'number'
+        ? expiresIn
+        : typeof expiresIn === 'string' && /^\d+(?:\.\d+)?$/.test(expiresIn)
+          ? Number(expiresIn)
+          : null;
+    return {
+      headers: { authorization: `Bearer ${tokenVal}` },
+      queryParams: {},
+      secretValues: [clientSecret, tokenVal],
+      issuedAtMs,
+      ...(expiresInSec !== null && expiresInSec > 0
+        ? { expiresAtMs: issuedAtMs + expiresInSec * 1000 }
+        : {}),
+    };
+  }
+
+  if (auth.type !== 'login') {
+    throw new CliUsageError(`Actor "${actorId}" does not use dynamic authentication.`);
+  }
+
+  const ctx: EnvResolutionContext = { env, missingVars: new Set<string>() };
+  const capturedSecrets: string[] = [];
+  const resolvedUrlStr = resolveEnvPlaceholders(auth.url, ctx).trim();
+  const resolvedHeaders: Record<string, string> = { accept: 'application/json' };
+  for (const [hk, hv] of Object.entries(auth.headers ?? {})) {
+    const resVal = resolveEnvPlaceholders(hv, ctx);
+    if (hv !== resVal && resVal.length > 0) capturedSecrets.push(resVal);
+    resolvedHeaders[hk.toLowerCase()] = resVal;
+  }
+  const resolvedBody =
+    auth.body !== undefined ? resolveAnyPlaceholders(auth.body, ctx, capturedSecrets) : undefined;
+  if (ctx.missingVars.size > 0) {
+    throw new CliUsageError(
+      `Actor "${actorId}" login auth missing environment variable(s): ${Array.from(ctx.missingVars).sort().join(', ')}.`,
+    );
+  }
+
+  assertUrlSafetyPreFlight(
+    resolvedUrlStr,
+    policy.safety,
+    policy.target.environment,
+    `actors.${actorId}.auth.url`,
+  );
+  const urlObj = new URL(resolvedUrlStr);
+  const method = auth.method ?? 'POST';
+  let bodyStr: string | undefined;
+  if (resolvedBody !== undefined && method !== 'GET' && method !== 'HEAD') {
+    bodyStr = typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody);
+    if (!('content-type' in resolvedHeaders)) {
+      resolvedHeaders['content-type'] = 'application/json';
+    }
+  }
+
+  const label = `Login request for actor "${actorId}"`;
+  let pinned;
+  try {
+    pinned = await verifyTargetAddressPreConnect(
+      urlObj.toString(),
+      policy.safety,
+      policy.target.environment,
+    );
+  } catch (err) {
+    throw new ExecutionError(`${label} was blocked: ${(err as Error).message}`);
+  }
+  const res = await dispatchAuthRequest(
+    label,
+    {
+      url: urlObj,
+      method,
+      headers: resolvedHeaders,
+      ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+      timeoutMs: policy.safety.timeoutMs,
+      maxResponseBytes: policy.safety.maxResponseBytes,
+      pinnedAddress: pinned,
+      tlsOptions,
+    },
+    capturedSecrets,
+  );
+
+  if (res.status < 200 || res.status >= 300) {
+    throw new ExecutionError(`${label} failed with HTTP ${String(res.status)}.`);
+  }
+
+  const outHeaders: Record<string, string> = {};
+  if (auth.tokenJsonPath) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(res.bodyText);
+    } catch {
+      throw new ExecutionError(
+        `Login response for actor "${actorId}" was not valid JSON for tokenJsonPath extraction.`,
+      );
+    }
+    const lookup = getJsonPathValues(parsedJson, auth.tokenJsonPath);
+    const extracted = lookup.values.find((v) => typeof v === 'string' && v.length > 0);
+    if (typeof extracted !== 'string') {
+      throw new ExecutionError(
+        `Login response for actor "${actorId}" did not contain string token at "${auth.tokenJsonPath}".`,
+      );
+    }
+    const targetHeader = (auth.headerName ?? 'authorization').toLowerCase();
+    const prefix = auth.tokenPrefix !== undefined ? auth.tokenPrefix : 'Bearer ';
+    outHeaders[targetHeader] = `${prefix}${extracted}`;
+    capturedSecrets.push(extracted);
+  }
+
+  if (auth.captureCookies !== false && res.setCookies.length > 0) {
+    const pairs = parseSetCookiePairs(res.setCookies);
+    if (pairs.length > 0) {
+      outHeaders['cookie'] = pairs.map((p) => p.pair).join('; ');
+      for (const p of pairs) {
+        capturedSecrets.push(p.value);
+      }
+    }
+  }
+
+  if (Object.keys(outHeaders).length === 0) {
+    throw new ExecutionError(
+      `Login auth for actor "${actorId}" extracted neither tokenJsonPath nor Set-Cookie headers.`,
+    );
+  }
+
+  return {
+    headers: outHeaders,
+    queryParams: {},
+    secretValues: capturedSecrets,
+    issuedAtMs,
+  };
+}
+
 export async function resolveAllActorAuthMaterial(
   actors: Record<string, ActorDefinition>,
   policy: AuthzPolicyDocument,
@@ -165,7 +398,7 @@ export async function resolveAllActorAuthMaterial(
   const dynamicEntries: Array<[string, ActorDefinition]> = [];
 
   for (const [actorId, actor] of Object.entries(actors)) {
-    if (actor.auth.type === 'oauth2ClientCredentials' || actor.auth.type === 'login') {
+    if (isDynamicAuth(actor.auth)) {
       dynamicEntries.push([actorId, actor]);
     } else {
       staticActors[actorId] = actor;
@@ -178,219 +411,106 @@ export async function resolveAllActorAuthMaterial(
   }
 
   const tlsOptions: TlsRequestOptions = loadTlsRequestOptions(policy.safety.tls);
-
   for (const [actorId, actor] of dynamicEntries) {
-    const auth = actor.auth;
-    if (auth.type === 'oauth2ClientCredentials') {
-      assertUrlSafetyPreFlight(
-        auth.tokenUrl,
-        policy.safety,
-        policy.target.environment,
-        `actors.${actorId}.auth.tokenUrl`,
-      );
-      const clientId = requireEnvVarValue(auth.clientIdEnv, env);
-      const clientSecret = requireEnvVarValue(auth.clientSecretEnv, env);
-      const form = new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: clientId,
-        client_secret: clientSecret,
-      });
-      if (auth.scope) form.set('scope', auth.scope);
-      if (auth.audience) form.set('audience', auth.audience);
-
-      const urlObj = new URL(auth.tokenUrl);
-      const pinned = await verifyTargetAddressPreConnect(
-        urlObj.toString(),
-        policy.safety,
-        policy.target.environment,
-      );
-      const res = await dispatchPinnedHttpRequest({
-        url: urlObj,
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          'content-type': 'application/x-www-form-urlencoded',
-        },
-        body: form.toString(),
-        timeoutMs: policy.safety.timeoutMs,
-        maxResponseBytes: policy.safety.maxResponseBytes,
-        pinnedAddress: pinned,
-        tlsOptions,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        throw new CliUsageError(
-          `OAuth2 token request for actor "${actorId}" failed with HTTP ${String(res.status)}.`,
-        );
-      }
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(res.bodyText);
-      } catch {
-        throw new CliUsageError(`OAuth2 token response for actor "${actorId}" was not valid JSON.`);
-      }
-      const tokenLookup = getJsonPathValues(parsedJson, 'access_token');
-      const tokenVal = tokenLookup.values.find((v) => typeof v === 'string' && v.length > 0);
-      if (typeof tokenVal !== 'string') {
-        throw new CliUsageError(
-          `OAuth2 token response for actor "${actorId}" omitted string "access_token".`,
-        );
-      }
-      map.set(actorId, {
-        headers: { authorization: `Bearer ${tokenVal}` },
-        queryParams: {},
-        secretValues: [clientSecret, tokenVal],
-      });
-    } else if (auth.type === 'login') {
-      const ctx: EnvResolutionContext = { env, missingVars: new Set<string>() };
-      const capturedSecrets: string[] = [];
-      const resolvedUrlStr = resolveEnvPlaceholders(auth.url, ctx).trim();
-      const resolvedHeaders: Record<string, string> = { accept: 'application/json' };
-      for (const [hk, hv] of Object.entries(auth.headers ?? {})) {
-        const resVal = resolveEnvPlaceholders(hv, ctx);
-        if (hv !== resVal && resVal.length > 0) capturedSecrets.push(resVal);
-        resolvedHeaders[hk.toLowerCase()] = resVal;
-      }
-      const resolvedBody =
-        auth.body !== undefined
-          ? resolveAnyPlaceholders(auth.body, ctx, capturedSecrets)
-          : undefined;
-      if (ctx.missingVars.size > 0) {
-        throw new CliUsageError(
-          `Actor "${actorId}" login auth missing environment variable(s): ${Array.from(ctx.missingVars).sort().join(', ')}.`,
-        );
-      }
-
-      assertUrlSafetyPreFlight(
-        resolvedUrlStr,
-        policy.safety,
-        policy.target.environment,
-        `actors.${actorId}.auth.url`,
-      );
-      const urlObj = new URL(resolvedUrlStr);
-      const method = auth.method ?? 'POST';
-      let bodyStr: string | undefined;
-      if (resolvedBody !== undefined && method !== 'GET' && method !== 'HEAD') {
-        bodyStr = typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody);
-        if (!('content-type' in resolvedHeaders)) {
-          resolvedHeaders['content-type'] = 'application/json';
-        }
-      }
-
-      const pinned = await verifyTargetAddressPreConnect(
-        urlObj.toString(),
-        policy.safety,
-        policy.target.environment,
-      );
-      const res = await dispatchPinnedHttpRequest({
-        url: urlObj,
-        method,
-        headers: resolvedHeaders,
-        ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-        timeoutMs: policy.safety.timeoutMs,
-        maxResponseBytes: policy.safety.maxResponseBytes,
-        pinnedAddress: pinned,
-        tlsOptions,
-      });
-
-      if (res.status < 200 || res.status >= 300) {
-        throw new CliUsageError(
-          `Login request for actor "${actorId}" failed with HTTP ${String(res.status)}.`,
-        );
-      }
-
-      const outHeaders: Record<string, string> = {};
-      if (auth.tokenJsonPath) {
-        let parsedJson: unknown;
-        try {
-          parsedJson = JSON.parse(res.bodyText);
-        } catch {
-          throw new CliUsageError(
-            `Login response for actor "${actorId}" was not valid JSON for tokenJsonPath extraction.`,
-          );
-        }
-        const lookup = getJsonPathValues(parsedJson, auth.tokenJsonPath);
-        const extracted = lookup.values.find((v) => typeof v === 'string' && v.length > 0);
-        if (typeof extracted !== 'string') {
-          throw new CliUsageError(
-            `Login response for actor "${actorId}" did not contain string token at "${auth.tokenJsonPath}".`,
-          );
-        }
-        const targetHeader = (auth.headerName ?? 'authorization').toLowerCase();
-        const prefix = auth.tokenPrefix !== undefined ? auth.tokenPrefix : 'Bearer ';
-        outHeaders[targetHeader] = `${prefix}${extracted}`;
-        capturedSecrets.push(extracted);
-      }
-
-      if (auth.captureCookies !== false && res.setCookies.length > 0) {
-        const pairs = parseSetCookiePairs(res.setCookies);
-        if (pairs.length > 0) {
-          outHeaders['cookie'] = pairs.map((p) => p.pair).join('; ');
-          for (const p of pairs) {
-            capturedSecrets.push(p.value);
-          }
-        }
-      }
-
-      if (Object.keys(outHeaders).length === 0) {
-        throw new CliUsageError(
-          `Login auth for actor "${actorId}" extracted neither tokenJsonPath nor Set-Cookie headers.`,
-        );
-      }
-
-      map.set(actorId, {
-        headers: outHeaders,
-        queryParams: {},
-        secretValues: capturedSecrets,
-      });
-    }
+    map.set(actorId, await acquireDynamicActorMaterial(actorId, actor, policy, env, tlsOptions));
   }
-
   return map;
 }
 
+function containsPlaceholder(value: string): boolean {
+  return /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value);
+}
+
+/**
+ * Builds a copy-pasteable curl template. Credentials and every placeholder-backed
+ * query/header/body value are rendered as ${VAR} expansions (never resolved values). Literal
+ * text is POSIX single-quoted, so no value can break out of its argument or run a command.
+ */
 export function buildSafeReproductionHint(tc: ResolvedTestCase): string {
   const parts: string[] = ['curl', '-sS', '-i', '-X', tc.method];
-  let displayUrl = tc.fullUrl;
+  const extraQuery: string[] = [];
   switch (tc.authConfig.type) {
     case 'none':
       break;
     case 'bearer':
-      parts.push('-H', `'Authorization: Bearer \${${tc.authConfig.tokenEnv}}'`);
+      parts.push('-H', shellQuoteTemplate(`Authorization: Bearer \${${tc.authConfig.tokenEnv}}`));
       break;
     case 'basic':
-      parts.push('-u', `"\${${tc.authConfig.usernameEnv}}:\${${tc.authConfig.passwordEnv}}"`);
+      parts.push(
+        '-u',
+        shellQuoteTemplate(`\${${tc.authConfig.usernameEnv}}:\${${tc.authConfig.passwordEnv}}`),
+      );
       break;
     case 'apiKey':
       if (tc.authConfig.in === 'header') {
-        parts.push('-H', `'${tc.authConfig.name}: \${${tc.authConfig.keyEnv}}'`);
+        parts.push('-H', shellQuoteTemplate(`${tc.authConfig.name}: \${${tc.authConfig.keyEnv}}`));
       } else {
-        const sep = displayUrl.includes('?') ? '&' : '?';
-        displayUrl = `${displayUrl}${sep}${encodeURIComponent(tc.authConfig.name)}=\${${tc.authConfig.keyEnv}}`;
+        extraQuery.push(`${encodeURIComponent(tc.authConfig.name)}=\${${tc.authConfig.keyEnv}}`);
       }
       break;
     case 'customHeaders':
       for (const [headerName, envVarName] of Object.entries(tc.authConfig.headersEnv)) {
-        parts.push('-H', `'${headerName}: \${${envVarName}}'`);
+        parts.push('-H', shellQuoteTemplate(`${headerName}: \${${envVarName}}`));
       }
       break;
     case 'oauth2ClientCredentials':
-      parts.push('-H', `'Authorization: Bearer \${OAUTH2_TOKEN_${tc.actorId.toUpperCase()}}'`);
+      parts.push(
+        '-H',
+        shellQuoteTemplate(
+          `Authorization: Bearer \${OAUTH2_TOKEN_${tc.actorId.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}}`,
+        ),
+      );
       break;
     case 'login':
-      parts.push('-H', `'Authorization: [DYNAMIC_LOGIN_SESSION_${tc.actorId.toUpperCase()}]'`);
+      parts.push(
+        '-H',
+        shellQuote(`Authorization: [DYNAMIC_LOGIN_SESSION_${tc.actorId.toUpperCase()}]`),
+      );
       break;
   }
-  for (const [k, v] of Object.entries(tc.extraHeaders)) {
+
+  // Placeholder expansion is only honoured for text taken from the policy file (templates);
+  // resolved values are always quoted as inert literals.
+  const fromTemplateHeaders = tc.templateHeaders !== undefined;
+  for (const [k, v] of Object.entries(tc.templateHeaders ?? tc.extraHeaders)) {
     const safeVal =
       SENSITIVE_HEADER_NAMES.has(k.toLowerCase()) || looksLikeLiteralSecret(v) ? '[REDACTED]' : v;
-    parts.push('-H', `'${k}: ${safeVal}'`);
+    const headerLine = `${k}: ${safeVal}`;
+    parts.push('-H', fromTemplateHeaders ? shellQuoteTemplate(headerLine) : shellQuote(headerLine));
   }
-  if (tc.requestBody !== undefined && tc.method !== 'GET' && tc.method !== 'HEAD') {
-    const rawBody =
-      typeof tc.requestBody === 'string' ? tc.requestBody : JSON.stringify(tc.requestBody);
-    const safeBody = redactSensitiveText(rawBody).replace(/'/g, "'\\''");
-    parts.push('-d', `'${safeBody}'`);
+
+  const fromTemplateBody = tc.templateBody !== undefined;
+  const displayBody = fromTemplateBody ? tc.templateBody : tc.requestBody;
+  if (displayBody !== undefined && tc.method !== 'GET' && tc.method !== 'HEAD') {
+    const rawBody = redactSensitiveText(
+      typeof displayBody === 'string' ? displayBody : JSON.stringify(displayBody),
+    );
+    parts.push('-d', fromTemplateBody ? shellQuoteTemplate(rawBody) : shellQuote(rawBody));
   }
-  parts.push(`'${redactSensitiveText(displayUrl)}'`);
+
+  parts.push(shellQuoteTemplate(buildDisplayUrl(tc, extraQuery)));
   return parts.join(' ');
+}
+
+/**
+ * The request URL for display: resolved path plus the *template* query, so environment values
+ * substituted into query parameters are shown as ${VAR} instead of their value.
+ */
+export function buildDisplayUrl(tc: ResolvedTestCase, extraQuery: readonly string[] = []): string {
+  let displayUrl: string;
+  try {
+    const parsed = new URL(tc.fullUrl);
+    const fromTemplate = tc.templateQueryParams !== undefined;
+    const pairs = Object.entries(tc.templateQueryParams ?? tc.queryParams)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(
+        ([k, v]) =>
+          `${encodeURIComponent(k)}=${fromTemplate && containsPlaceholder(v) ? v : encodeURIComponent(v)}`,
+      );
+    const query = [...pairs, ...extraQuery].join('&');
+    displayUrl = `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ''}`;
+  } catch {
+    displayUrl = tc.fullUrl;
+  }
+  return redactSensitiveText(displayUrl);
 }

@@ -1,0 +1,6 @@
+# Default owner for everything in the toolkit. Changes to automation and
+# supply-chain configuration always require an owner review.
+*                   @Palonziy
+/.github/           @Palonziy
+/tools/*/action.yml @Palonziy
+/tools/*/.github/   @Palonziy

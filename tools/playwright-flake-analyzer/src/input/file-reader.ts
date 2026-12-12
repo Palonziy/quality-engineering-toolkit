@@ -3,7 +3,10 @@ import path from 'node:path';
 import { InputFileError } from '../domain/errors.js';
 
 export const DEFAULT_MAX_INPUT_BYTES = 50 * 1024 * 1024; // 50 MiB
-export const MAX_ALLOWED_INPUT_BYTES = 512 * 1024 * 1024; // 512 MiB (safe ceiling for UTF-8 JSON.parse)
+// Upper bound accepted by --max-input-mb. Analysis keeps the parsed report and the generated
+// report in memory (roughly 25x the input size), so inputs near this ceiling need a larger
+// V8 heap (NODE_OPTIONS=--max-old-space-size).
+export const MAX_ALLOWED_INPUT_BYTES = 512 * 1024 * 1024; // 512 MiB
 
 export interface ReadJsonResult {
   resolvedPath: string | null;
@@ -21,6 +24,54 @@ export function validatePathString(rawPath: string, label: string): string {
   return path.resolve(rawPath);
 }
 
+/**
+ * Decodes JSON bytes to text. JSON is UTF-8 by specification, but reports redirected through
+ * Windows PowerShell 5.1 (`> report.json`) are UTF-16LE with a byte order mark, and some
+ * editors prepend a UTF-8 byte order mark. Both are detected and decoded; UTF-32 is rejected
+ * with a precise message.
+ */
+export function decodeJsonBuffer(buffer: Buffer, sourceLabel: string): string {
+  const b0 = buffer[0];
+  const b1 = buffer[1];
+  const b2 = buffer[2];
+  const b3 = buffer[3];
+
+  if (
+    (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00) ||
+    (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff)
+  ) {
+    throw new InputFileError(
+      `Input ${sourceLabel} is UTF-32 encoded, which is not supported. Re-save the report as UTF-8.`,
+    );
+  }
+  if (b0 === 0xef && b1 === 0xbb && b2 === 0xbf) {
+    return buffer.toString('utf8', 3);
+  }
+  if (b0 === 0xff && b1 === 0xfe) {
+    return buffer.toString('utf16le', 2);
+  }
+  if (b0 === 0xfe && b1 === 0xff) {
+    return decodeUtf16BigEndian(buffer.subarray(2), sourceLabel);
+  }
+  // JSON starts with an ASCII character, so a NUL in the first two bytes means BOM-less UTF-16.
+  if (buffer.length >= 2 && b0 !== 0x00 && b1 === 0x00) {
+    return buffer.toString('utf16le');
+  }
+  if (buffer.length >= 2 && b0 === 0x00 && b1 !== 0x00) {
+    return decodeUtf16BigEndian(buffer, sourceLabel);
+  }
+  return buffer.toString('utf8');
+}
+
+function decodeUtf16BigEndian(bytes: Buffer, sourceLabel: string): string {
+  if (bytes.length % 2 !== 0) {
+    throw new InputFileError(
+      `Input ${sourceLabel} looks like UTF-16 but has an odd number of bytes. Re-save the report as UTF-8.`,
+    );
+  }
+  return Buffer.from(bytes).swap16().toString('utf16le');
+}
+
 function parseJsonContent(content: string, sourceLabel: string): unknown {
   if (content.trim().length === 0) {
     throw new InputFileError(`Input ${sourceLabel} is empty.`);
@@ -29,6 +80,11 @@ function parseJsonContent(content: string, sourceLabel: string): unknown {
   try {
     return JSON.parse(content);
   } catch (err) {
+    if (err instanceof RangeError) {
+      throw new InputFileError(
+        `Input ${sourceLabel} is nested too deeply to be parsed as a Playwright JSON report.`,
+      );
+    }
     throw new InputFileError(`Invalid JSON in ${sourceLabel}: ${(err as Error).message}`);
   }
 }
@@ -69,7 +125,7 @@ export function readJsonFromStdin(
     chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
   }
 
-  const content = Buffer.concat(chunks, totalBytes).toString('utf8');
+  const content = decodeJsonBuffer(Buffer.concat(chunks, totalBytes), 'stdin');
   return {
     resolvedPath: null,
     fileName: 'stdin',
@@ -120,18 +176,19 @@ export function readJsonReportFile(
     );
   }
 
-  let content: string;
+  let bytes: Buffer;
   try {
-    content = fs.readFileSync(resolvedPath, 'utf8');
+    bytes = fs.readFileSync(resolvedPath);
   } catch (err) {
     throw new InputFileError(
       `Failed to read input file "${rawInputPath}": ${(err as Error).message}`,
     );
   }
 
+  const sourceLabel = `"${rawInputPath}"`;
   return {
     resolvedPath,
     fileName: path.basename(resolvedPath),
-    data: parseJsonContent(content, `"${rawInputPath}"`),
+    data: parseJsonContent(decodeJsonBuffer(bytes, sourceLabel), sourceLabel),
   };
 }

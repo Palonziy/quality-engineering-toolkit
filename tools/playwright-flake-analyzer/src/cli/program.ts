@@ -1,7 +1,12 @@
+import path from 'node:path';
 import { Command, CommanderError } from 'commander';
 import { TOOL_VERSION, analyzePlaywrightReport } from '../analyzer/analyze.js';
 import { DEFAULT_SLOW_LIMIT } from '../analyzer/metrics.js';
-import { DEFAULT_HISTORY_LIMIT, applyAndPersistHistory } from '../analyzer/history.js';
+import {
+  DEFAULT_HISTORY_LIMIT,
+  applyAndPersistHistory,
+  previewHistoryTrend,
+} from '../analyzer/history.js';
 import { AnalyzerError, CliUsageError } from '../domain/errors.js';
 import type { QualityGateConfig } from '../domain/types.js';
 import {
@@ -9,7 +14,7 @@ import {
   MAX_ALLOWED_INPUT_BYTES,
   readJsonReportFile,
 } from '../input/file-reader.js';
-import { validateOutputPath, writeOutputFile } from '../input/file-writer.js';
+import { type ProtectedPath, validateOutputPath, writeOutputFile } from '../input/file-writer.js';
 import { renderGithubAnnotations } from '../reporters/github-annotations-reporter.js';
 import { DEFAULT_MAX_DISPLAY } from '../reporters/format-helpers.js';
 import { renderHtmlReport } from '../reporters/html-reporter.js';
@@ -17,7 +22,7 @@ import { renderJsonReport } from '../reporters/json-reporter.js';
 import { renderMarkdownReport } from '../reporters/markdown-reporter.js';
 import { renderTerminalReport } from '../reporters/terminal-reporter.js';
 import { startLiveReportServer } from '../server/live-server.js';
-import { loadCliConfig } from './config-loader.js';
+import { loadCliConfig, resolveConfigRelativePath } from './config-loader.js';
 import { EXIT_CODES } from './exit-codes.js';
 
 export type OutputFormat = 'terminal' | 'json' | 'markdown' | 'html' | 'github-annotations';
@@ -39,6 +44,12 @@ export interface AnalyzeCliOptions {
   maxFailedCount?: number;
   failOnInterrupted: boolean;
   failOnInconclusive: boolean;
+  allowEmpty?: boolean;
+  allowGlobalErrors?: boolean;
+  /** Repository-relative directory of Playwright's rootDir, used for annotation paths. */
+  pathPrefix?: string;
+  /** Resolved path of the loaded config file, protected from being overwritten by output. */
+  configPath?: string;
   slowLimit: number;
   slowThreshold: number;
   maxDisplay: number;
@@ -73,6 +84,9 @@ interface RawCommanderOptions {
   maxFailedCount?: string;
   failOnInterrupted?: boolean;
   failOnInconclusive?: boolean;
+  allowEmpty?: boolean;
+  allowGlobalErrors?: boolean;
+  pathPrefix?: string;
   slowLimit?: string;
   slowThreshold?: string;
   maxDisplay?: string;
@@ -90,10 +104,11 @@ function parseFiniteNumber(raw: string, flagName: string, min: number, max: numb
   if (trimmed.length === 0) {
     throw new CliUsageError(`Invalid value for ${flagName}: expected a number.`);
   }
-  const num = Number(trimmed);
+  // Plain decimal notation only: Number() would also accept "0x10", "1e3", "Infinity" or "".
+  const num = /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : Number.NaN;
   if (!Number.isFinite(num) || num < min || num > max) {
     throw new CliUsageError(
-      `Invalid value "${raw}" for ${flagName}: must be a finite number between ${String(min)} and ${String(max)}.`,
+      `Invalid value "${raw}" for ${flagName}: must be a decimal number between ${String(min)} and ${String(max)}.`,
     );
   }
   return num;
@@ -161,6 +176,12 @@ function buildQualityGateConfig(opts: Partial<AnalyzeCliOptions>): QualityGateCo
   if (opts.failOnInconclusive) {
     gate.failOnInconclusive = true;
   }
+  if (opts.allowEmpty) {
+    gate.allowEmpty = true;
+  }
+  if (opts.allowGlobalErrors) {
+    gate.allowGlobalErrors = true;
+  }
   return gate;
 }
 
@@ -169,7 +190,7 @@ function isCliSource(cmd: Command, optName: string): boolean {
 }
 
 function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): AnalyzeCliOptions {
-  const { config } = loadCliConfig(rawOpts.config);
+  const { config, configPath } = loadCliConfig(rawOpts.config);
 
   const format = isCliSource(cmd, 'format')
     ? parseFormat(rawOpts.format ?? 'terminal')
@@ -244,15 +265,47 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   if (typeof rawOpts.output === 'string') {
     merged.output = rawOpts.output;
   }
+  if (configPath !== null) {
+    merged.configPath = configPath;
+  }
 
-  const baselinePath = isCliSource(cmd, 'baseline') ? rawOpts.baseline : config.baseline;
+  // Paths given on the command line are relative to the working directory; paths written in
+  // a config file are relative to that file.
+  const baselinePath = isCliSource(cmd, 'baseline')
+    ? rawOpts.baseline
+    : config.baseline !== undefined
+      ? resolveConfigRelativePath(config.baseline, configPath)
+      : undefined;
   if (typeof baselinePath === 'string') {
     merged.baseline = baselinePath;
   }
 
-  const historyPath = isCliSource(cmd, 'history') ? rawOpts.history : config.history;
+  const historyPath = isCliSource(cmd, 'history')
+    ? rawOpts.history
+    : config.history !== undefined
+      ? resolveConfigRelativePath(config.history, configPath)
+      : undefined;
   if (typeof historyPath === 'string') {
     merged.history = historyPath;
+  }
+
+  if (isCliSource(cmd, 'allowEmpty') ? Boolean(rawOpts.allowEmpty) : (config.allowEmpty ?? false)) {
+    merged.allowEmpty = true;
+  }
+  if (
+    isCliSource(cmd, 'allowGlobalErrors')
+      ? Boolean(rawOpts.allowGlobalErrors)
+      : (config.allowGlobalErrors ?? false)
+  ) {
+    merged.allowGlobalErrors = true;
+  }
+
+  const pathPrefix = isCliSource(cmd, 'pathPrefix') ? rawOpts.pathPrefix : config.pathPrefix;
+  if (typeof pathPrefix === 'string') {
+    if (pathPrefix.includes('\0') || /[\r\n]/.test(pathPrefix)) {
+      throw new CliUsageError('Invalid value for --path-prefix: must be a single-line path.');
+    }
+    merged.pathPrefix = pathPrefix;
   }
 
   if (rawOpts.maxFlakyRate !== undefined) {
@@ -299,6 +352,12 @@ function mergeOptionsWithConfig(cmd: Command, rawOpts: RawCommanderOptions): Ana
   return merged;
 }
 
+/** Repository root used to turn Playwright's rootDir into a repository-relative prefix. */
+function resolveWorkspaceDir(): string {
+  const fromActions = process.env['GITHUB_WORKSPACE'];
+  return fromActions !== undefined && fromActions.length > 0 ? fromActions : process.cwd();
+}
+
 export function executeAnalyzeCommand(
   reportPath: string,
   options: AnalyzeCliOptions,
@@ -307,10 +366,35 @@ export function executeAnalyzeCommand(
   const maxBytes = Math.round(options.maxInputMb * 1024 * 1024);
   const loaded = readJsonReportFile(reportPath, maxBytes);
 
+  if (options.history !== undefined && options.history.trim() === '-') {
+    throw new CliUsageError('History path cannot be "-" (stdin). Provide a file path.');
+  }
+
+  // Files this run reads must never be replaced by what it writes.
+  const baselineGuard: ProtectedPath[] =
+    options.baseline !== undefined && options.baseline.trim() !== '-'
+      ? [{ path: path.resolve(options.baseline), label: 'baseline file' }]
+      : [];
+  const configGuard: ProtectedPath[] =
+    options.configPath !== undefined ? [{ path: options.configPath, label: 'config file' }] : [];
+  const historyGuard: ProtectedPath[] =
+    options.history !== undefined
+      ? [{ path: path.resolve(options.history), label: 'history ledger' }]
+      : [];
+  const outputWriteOptions = {
+    inputResolvedPath: loaded.resolvedPath,
+    overwrite: options.overwrite,
+    protectedPaths: [...baselineGuard, ...historyGuard, ...configGuard],
+  };
+
   if (options.output !== undefined) {
-    validateOutputPath(options.output, {
+    validateOutputPath(options.output, outputWriteOptions);
+  }
+  if (options.history !== undefined) {
+    validateOutputPath(options.history, {
       inputResolvedPath: loaded.resolvedPath,
-      overwrite: options.overwrite,
+      overwrite: true,
+      protectedPaths: [...baselineGuard, ...configGuard],
     });
   }
 
@@ -333,15 +417,16 @@ export function executeAnalyzeCommand(
     projectFilter: options.projectFilter,
     tagFilter: options.tagFilter,
     qualityGate: buildQualityGateConfig(options),
+    workspaceDir: resolveWorkspaceDir(),
+    ...(options.pathPrefix !== undefined ? { pathPrefix: options.pathPrefix } : {}),
     ...(baselineData !== undefined ? { baselineData } : {}),
     ...(baselineSource !== undefined ? { baselineSource } : {}),
   });
 
+  // The trend shown in the report is computed first; the ledger itself is only written once
+  // the report has been delivered, so a failed run leaves no trace in the history.
   if (options.history !== undefined) {
-    report.history = applyAndPersistHistory(options.history, report, {
-      historyLimit: options.historyLimit,
-      inputResolvedPath: loaded.resolvedPath,
-    });
+    report.history = previewHistoryTrend(options.history, report, options.historyLimit);
   }
 
   let rendered: string;
@@ -371,15 +456,20 @@ export function executeAnalyzeCommand(
   }
 
   if (options.output !== undefined) {
-    const writtenPath = writeOutputFile(options.output, rendered, {
-      inputResolvedPath: loaded.resolvedPath,
-      overwrite: options.overwrite,
-    });
+    const writtenPath = writeOutputFile(options.output, rendered, outputWriteOptions);
     if (!options.quiet) {
       io.stderr(`Report written to ${writtenPath}\n`);
     }
   } else {
     io.stdout(rendered);
+  }
+
+  if (options.history !== undefined) {
+    applyAndPersistHistory(options.history, report, {
+      historyLimit: options.historyLimit,
+      inputResolvedPath: loaded.resolvedPath,
+      protectedPaths: [...baselineGuard, ...configGuard],
+    });
   }
 
   if (report.qualityGate.configured && !report.qualityGate.passed) {
@@ -466,6 +556,20 @@ export function createCliProgram(io: CliIo): {
       false,
     )
     .option(
+      '--allow-empty',
+      'Do not fail a configured quality gate when zero tests were executed',
+      false,
+    )
+    .option(
+      '--allow-global-errors',
+      'Do not fail a configured quality gate when the report has top-level global errors',
+      false,
+    )
+    .option(
+      '--path-prefix <dir>',
+      'Repository-relative directory of the Playwright rootDir, prepended to file paths in GitHub annotations (default: derived from the report)',
+    )
+    .option(
       '--slow-limit <count>',
       'Maximum number of slowest tests to report',
       String(DEFAULT_SLOW_LIMIT),
@@ -477,7 +581,7 @@ export function createCliProgram(io: CliIo): {
     )
     .option(
       '--max-display <count>',
-      'Maximum items shown per section in terminal/markdown output (0 = unlimited)',
+      'Maximum items shown per section in terminal/markdown output (0 = unlimited); github-annotations shows at most 10 per level',
       String(DEFAULT_MAX_DISPLAY),
     )
     .option(
@@ -512,10 +616,13 @@ export function createCliProgram(io: CliIo): {
     .option('-c, --config <path>', 'Path to .pwflakerc.json or pw-flake.config.json')
     .option('-p, --port <port>', 'Port on 127.0.0.1 to listen on (0 for random)', '4173')
     .option('-b, --baseline <path>', 'Compare against a baseline report or quarantine JSON file')
-    .option('--history <path>', 'Update and read a persistent multi-run flake history JSON file')
+    .option(
+      '--history <path>',
+      'Read a multi-run flake history JSON file to show trends (serve never writes it)',
+    )
     .option(
       '--history-limit <runs>',
-      'Maximum number of recent runs retained in the history file',
+      'Number of recent runs considered when previewing history trends',
       String(DEFAULT_HISTORY_LIMIT),
     )
     .option('--max-flaky-rate <percent>', 'Quality gate threshold (0-100)')
@@ -526,6 +633,12 @@ export function createCliProgram(io: CliIo): {
     .option('--max-failed-count <count>', 'Quality gate failed count integer')
     .option('--fail-on-interrupted', 'Quality gate flag for interrupted tests', false)
     .option('--fail-on-inconclusive', 'Quality gate flag for inconclusive tests', false)
+    .option('--allow-empty', 'Do not fail a configured gate when zero tests were executed', false)
+    .option(
+      '--allow-global-errors',
+      'Do not fail a configured gate when the report has global errors',
+      false,
+    )
     .option(
       '--slow-limit <count>',
       'Maximum number of slowest tests to report',
@@ -573,6 +686,8 @@ export function createCliProgram(io: CliIo): {
           projectFilter: merged.projectFilter,
           tagFilter: merged.tagFilter,
           qualityGate: buildQualityGateConfig(merged),
+          workspaceDir: resolveWorkspaceDir(),
+          ...(merged.pathPrefix !== undefined ? { pathPrefix: merged.pathPrefix } : {}),
           ...(baselineData !== undefined ? { baselineData } : {}),
           ...(baselineSource !== undefined ? { baselineSource } : {}),
         },
@@ -601,6 +716,19 @@ export function createCliProgram(io: CliIo): {
   };
 }
 
+/**
+ * Swallows the error a stream raises when its reader has gone away (EPIPE, or EOF on Windows
+ * pipes). Any other stream error is rethrown.
+ */
+export function ignoreBrokenPipe(stream: NodeJS.WritableStream): void {
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE' || err.code === 'EOF' || err.code === 'ERR_STREAM_DESTROYED') {
+      return;
+    }
+    throw err;
+  });
+}
+
 export async function runCli(argv: string[], customIo?: Partial<CliIo>): Promise<number> {
   const io: CliIo = {
     stdout: customIo?.stdout ?? ((text: string) => process.stdout.write(text)),
@@ -616,10 +744,9 @@ export async function runCli(argv: string[], customIo?: Partial<CliIo>): Promise
     return getExitCode();
   } catch (err) {
     if (err instanceof CommanderError) {
-      if (err.code === 'commander.helpDisplayed' || err.code === 'commander.version') {
-        return EXIT_CODES.SUCCESS;
-      }
-      return EXIT_CODES.INVALID_ARGUMENTS;
+      // Commander reports every successful informational exit (--help, --version and the
+      // "help [command]" command) with exit code 0; everything else is a usage error.
+      return err.exitCode === 0 ? EXIT_CODES.SUCCESS : EXIT_CODES.INVALID_ARGUMENTS;
     }
 
     if (err instanceof AnalyzerError) {

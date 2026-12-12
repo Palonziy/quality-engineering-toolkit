@@ -8,6 +8,7 @@ pub use finding::{
 };
 pub use manifest::{
     ArtifactChangeRecord, ArtifactOutcomeStatus, FieldRedactionEntry, RedactionManifest,
+    ResidualFinding,
 };
 pub use report::{
     CoverageSummary, CoverageWarning, FileCoverageStatus, GateCheck, GateResult,

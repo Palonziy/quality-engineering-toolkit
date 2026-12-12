@@ -50,7 +50,11 @@ function substitutePathParameters(
   return replaced;
 }
 
-function buildTargetUrl(
+/**
+ * Builds the absolute request URL for a path relative to target.baseUrl. Shared by test cases and
+ * setup/teardown lifecycle steps so both honour the same OpenAPI server base path.
+ */
+export function buildTargetUrl(
   baseUrl: string,
   resolvedPath: string,
   queryParams: Record<string, string>,
@@ -74,9 +78,26 @@ function buildTargetUrl(
   return base.toString();
 }
 
+export interface UnmatchedRule {
+  policyId: string;
+  reason: string;
+}
+
 export interface MatrixBuildResult {
   cases: ResolvedTestCase[];
   warnings: string[];
+  /** Rules that expanded to zero test cases (they would silently test nothing). */
+  unmatchedRules: UnmatchedRule[];
+}
+
+interface CaseOrigin {
+  /** -1 for an explicit `actors:` rule, otherwise the role inheritance distance. */
+  specificity: number;
+  roleId: string | null;
+}
+
+function sameStatusSet(a: number[], b: number[]): boolean {
+  return a.length === b.length && [...a].sort().join(',') === [...b].sort().join(',');
 }
 
 export function buildAuthorizationMatrix(
@@ -86,16 +107,27 @@ export function buildAuthorizationMatrix(
   const warnings: string[] = [...(openApiIndex?.warnings ?? [])];
   const roleState = resolveRolesAndActors(policy);
   const caseMap = new Map<string, ResolvedTestCase>();
+  const originMap = new Map<string, CaseOrigin>();
+  const ruleCaseCounts = new Map<string, number>();
 
   function applyRuleForActor(
     rule: PolicyRuleDefinition,
     actorId: string,
     ruleOrigin: 'actor' | 'role',
     resourceId: string,
+    roleId: string | null,
   ): void {
-    const actor = policy.actors[actorId];
-    const resource = policy.resources[resourceId];
-    if (!actor || !resource) return;
+    const actor = Object.hasOwn(policy.actors, actorId) ? policy.actors[actorId] : undefined;
+    const resource = Object.hasOwn(policy.resources, resourceId)
+      ? policy.resources[resourceId]
+      : undefined;
+    if (!actor) {
+      throw new CliUsageError(`Policy "${rule.id}" references unknown actor "${actorId}".`);
+    }
+    if (!resource) {
+      throw new CliUsageError(`Policy "${rule.id}" references unknown resource "${resourceId}".`);
+    }
+    ruleCaseCounts.set(rule.id, (ruleCaseCounts.get(rule.id) ?? 0) + 1);
 
     const method = rule.method ?? resource.method ?? ACTION_DEFAULT_VERB[rule.action];
     let pathTemplate: string;
@@ -225,6 +257,15 @@ export function buildAuthorizationMatrix(
       queryParams,
       extraHeaders,
       ...(resource.parameters?.body !== undefined ? { requestBody: resource.parameters.body } : {}),
+      ...(resource.parameterTemplates?.query !== undefined
+        ? { templateQueryParams: resource.parameterTemplates.query }
+        : {}),
+      ...(resource.parameterTemplates?.headers !== undefined
+        ? { templateHeaders: resource.parameterTemplates.headers }
+        : {}),
+      ...(resource.parameterTemplates?.body !== undefined
+        ? { templateBody: resource.parameterTemplates.body }
+        : {}),
       operationId,
       expectedDecision: rule.expected,
       expectedStatus: [...rule.expectedStatus],
@@ -232,18 +273,29 @@ export function buildAuthorizationMatrix(
       assertions,
     };
 
+    const origin: CaseOrigin = {
+      specificity:
+        ruleOrigin === 'actor'
+          ? -1
+          : (roleState.actorRoleDistance.get(actorId)?.get(roleId ?? '') ?? 0),
+      roleId,
+    };
     const existing = caseMap.get(tupleKey);
-    if (!existing) {
+    const existingOrigin = originMap.get(tupleKey);
+    if (!existing || !existingOrigin) {
       caseMap.set(tupleKey, nextCase);
+      originMap.set(tupleKey, origin);
       return;
     }
 
-    // Specific actor rule overrides broader role rule cleanly
-    if (existing.ruleOrigin === 'role' && ruleOrigin === 'actor') {
+    // Most specific rule wins: an explicit actor rule beats any role rule, and a rule for a
+    // role the actor holds directly beats a rule the actor only receives through inheritance.
+    if (origin.specificity < existingOrigin.specificity) {
       caseMap.set(tupleKey, nextCase);
+      originMap.set(tupleKey, origin);
       return;
     }
-    if (existing.ruleOrigin === 'actor' && ruleOrigin === 'role') {
+    if (origin.specificity > existingOrigin.specificity) {
       return;
     }
 
@@ -252,14 +304,22 @@ export function buildAuthorizationMatrix(
     }
 
     if (existing.expectedDecision === nextCase.expectedDecision) {
-      throw new CliUsageError(
-        `Duplicate policy matrix entry for (${actorId}, ${resourceId}, ${effectiveMethod}) across rules "${existing.policyId}" and "${rule.id}".`,
-      );
+      // Overlapping rules that agree are deduplicated; the first declared rule is kept.
+      if (
+        !sameStatusSet(existing.expectedStatus, nextCase.expectedStatus) ||
+        JSON.stringify(existing.assertions) !== JSON.stringify(nextCase.assertions)
+      ) {
+        warnings.push(
+          `Rules "${existing.policyId}" and "${rule.id}" both ${nextCase.expectedDecision} (${actorId}, ${resourceId}, ${effectiveMethod}) but declare different expectedStatus/assertions; "${existing.policyId}" (declared first) is used.`,
+        );
+      }
+      return;
     }
 
     if (policy.conflictStrategy === 'deny-overrides') {
       if (nextCase.expectedDecision === 'deny') {
         caseMap.set(tupleKey, nextCase);
+        originMap.set(tupleKey, origin);
       }
       return;
     }
@@ -269,21 +329,34 @@ export function buildAuthorizationMatrix(
     );
   }
 
+  const unmatchedRules: UnmatchedRule[] = [];
   for (const rule of policy.policies) {
     for (const resourceId of rule.resources) {
       for (const roleId of rule.roles ?? []) {
         const matchedActors = roleState.roleToActors.get(roleId) ?? [];
         for (const actorId of matchedActors) {
-          const actorDef = policy.actors[actorId];
+          const actorDef = Object.hasOwn(policy.actors, actorId)
+            ? policy.actors[actorId]
+            : undefined;
           if (actorDef?.expectInvalidAuth) {
             continue; // Invalid-auth test identities must be targeted explicitly via actors: [...]
           }
-          applyRuleForActor(rule, actorId, 'role', resourceId);
+          applyRuleForActor(rule, actorId, 'role', resourceId, roleId);
         }
       }
       for (const actorId of rule.actors ?? []) {
-        applyRuleForActor(rule, actorId, 'actor', resourceId);
+        applyRuleForActor(rule, actorId, 'actor', resourceId, null);
       }
+    }
+    if ((ruleCaseCounts.get(rule.id) ?? 0) === 0) {
+      const reason =
+        (rule.actors ?? []).length === 0
+          ? `role(s) [${(rule.roles ?? []).join(', ')}] are not held by any actor (actors with expectInvalidAuth are only matched through "actors:")`
+          : 'no actor/resource combination was produced';
+      unmatchedRules.push({ policyId: rule.id, reason });
+      warnings.push(
+        `Policy rule "${rule.id}" matched no actor and produced no test cases: ${reason}.`,
+      );
     }
   }
 
@@ -338,5 +411,5 @@ export function buildAuthorizationMatrix(
     }
   }
 
-  return { cases, warnings };
+  return { cases, warnings, unmatchedRules };
 }

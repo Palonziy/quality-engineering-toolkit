@@ -46,6 +46,7 @@ describe('redaction & ANSI sanitization', () => {
     const unclosed = `api_key="${'a'.repeat(50_000)}`;
     const safeOut = redactSensitiveText(unclosed);
     expect(Date.now() - start).toBeLessThan(250);
-    expect(safeOut).toBe(unclosed);
+    expect(safeOut).toContain('api_key="');
+    expect(safeOut.length).toBeLessThanOrEqual(unclosed.length);
   });
 });

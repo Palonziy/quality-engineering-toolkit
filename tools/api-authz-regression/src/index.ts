@@ -1,4 +1,6 @@
 export {
+  acquireDynamicActorMaterial,
+  buildDisplayUrl,
   buildSafeReproductionHint,
   resolveAllActorAuthMaterial,
   resolveAllActorSecrets,
@@ -15,8 +17,14 @@ export {
   resolveEnvPlaceholders,
 } from './config/env-resolver.js';
 export { loadPolicyFile, parsePolicyContent } from './config/policy-loader.js';
-export type { LoadedPolicyResult } from './config/policy-loader.js';
-export { AuthzError, CliUsageError, InputFileError, OutputFileError } from './domain/errors.js';
+export type { LoadedPolicyResult, ParsedPolicyResult } from './config/policy-loader.js';
+export {
+  AuthzError,
+  CliUsageError,
+  ExecutionError,
+  InputFileError,
+  OutputFileError,
+} from './domain/errors.js';
 export { REPORT_SCHEMA_VERSION, TOOL_NAME, TOOL_VERSION } from './domain/types.js';
 export type {
   ActorAuthConfig,
@@ -40,6 +48,7 @@ export type {
   QualityGateCheck,
   QualityGateConfig,
   QualityGateResult,
+  RedirectHop,
   RedirectPolicy,
   ResolvedTestCase,
   ResourceDefinition,
@@ -58,8 +67,8 @@ export {
   mapCategoryToOwasp,
   mapFailureTypeForUnexpectedAccess,
 } from './matrix/classifier.js';
-export { buildAuthorizationMatrix } from './matrix/matrix-builder.js';
-export type { MatrixBuildResult } from './matrix/matrix-builder.js';
+export { buildAuthorizationMatrix, buildTargetUrl } from './matrix/matrix-builder.js';
+export type { MatrixBuildResult, UnmatchedRule } from './matrix/matrix-builder.js';
 export { resolveRolesAndActors } from './matrix/role-resolver.js';
 export type { ResolvedRolesState } from './matrix/role-resolver.js';
 export { computeOpenApiCoverage } from './openapi/coverage.js';
@@ -79,24 +88,47 @@ export { renderMarkdownReport, renderPlanMarkdown } from './reporters/markdown-r
 export { renderPlanTerminal, renderTerminalReport } from './reporters/terminal-reporter.js';
 export { evaluateResponseAssertions } from './runner/assertions.js';
 export type { HttpResponseCapture } from './runner/assertions.js';
-export { dispatchPinnedHttpRequest, loadTlsRequestOptions } from './runner/http-client.js';
+export {
+  destroyHttpAgents,
+  dispatchPinnedHttpRequest,
+  HttpTimeoutError,
+  loadTlsRequestOptions,
+} from './runner/http-client.js';
 export type { RawHttpResponse, TlsRequestOptions } from './runner/http-client.js';
 export { executeAuthorizationSuite } from './runner/http-executor.js';
+export type { ExecuteSuiteOptions } from './runner/http-executor.js';
+export {
+  describeJsonPathProblem,
+  evaluateJsonPath,
+  getJsonPathValues,
+  JsonPathSyntaxError,
+  parseJsonPath,
+} from './runner/json-path.js';
+export type { JsonPathSegment } from './runner/json-path.js';
 export { RateLimiter } from './runner/rate-limiter.js';
 export { buildAuthzReport, evaluateQualityGate } from './runner/report-builder.js';
 export {
   formatSafeErrorSummary,
+  isSecretLikeName,
   looksLikeLiteralSecret,
+  maskKnownSecrets,
   maskSecretValues,
   redactSensitiveText,
   sanitizeDisplayText,
   sanitizeText,
+  shellQuote,
+  shellQuoteTemplate,
+  stripUrlCredentials,
 } from './security/redaction.js';
 export {
   assertTargetSafetyPreFlight,
+  assertUrlSafetyPreFlight,
+  collectSafetyWarnings,
+  isCloudMetadataHostname,
   isCloudMetadataIp,
   isHostAllowlisted,
   isLoopbackAddress,
   isPrivateOrLinkLocalIp,
+  looksLikeProductionHostname,
   verifyTargetAddressPreConnect,
 } from './security/safety-guards.js';

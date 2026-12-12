@@ -178,7 +178,7 @@ scenario:
   });
 
   it('rejects CR/LF header injection in http1-last-byte', async () => {
-    const results = await executeHttp1LastByteBatch(
+    const { results } = await executeHttp1LastByteBatch(
       [
         {
           url: 'http://127.0.0.1:9999/api/test',
@@ -200,6 +200,6 @@ scenario:
         environment: 'local',
       },
     );
-    expect(results[0]?.transportError).toContain('CR/LF');
+    expect(results[0]?.transportError).toContain('line breaks');
   });
 });

@@ -1,4 +1,8 @@
-import { formatErrorSummary, sanitizeDisplayText } from '../domain/redaction.js';
+import {
+  formatDescriptiveText,
+  formatErrorSummary,
+  sanitizeDisplayText,
+} from '../domain/redaction.js';
 import type {
   AttemptStatus,
   NormalizedAttempt,
@@ -157,7 +161,7 @@ function normalizeAttempts(
   });
 }
 
-function normalizeAnnotations(rawTest: RawPlaywrightTest): TestAnnotationInfo[] {
+function normalizeAnnotations(rawTest: RawPlaywrightTest, redact: boolean): TestAnnotationInfo[] {
   const result: TestAnnotationInfo[] = [];
   for (const ann of rawTest.annotations ?? []) {
     if (typeof ann.type === 'string' && ann.type.length > 0) {
@@ -167,7 +171,9 @@ function normalizeAnnotations(rawTest: RawPlaywrightTest): TestAnnotationInfo[] 
       }
       const entry: TestAnnotationInfo = { type: safeType };
       if (typeof ann.description === 'string' && ann.description.length > 0) {
-        entry.description = sanitizeDisplayText(ann.description);
+        // Descriptions are free text (often issue URLs), so they get the same credential
+        // redaction as error summaries. Titles, paths and tags are identifiers and are not redacted.
+        entry.description = formatDescriptiveText(ann.description, redact);
       }
       result.push(entry);
     }
@@ -257,7 +263,7 @@ function normalizeSpecTests(
       tags,
       expectedStatus,
       attempts,
-      annotations: normalizeAnnotations(rawTest),
+      annotations: normalizeAnnotations(rawTest, redact),
     };
 
     if (typeof rawTest.status === 'string') {
@@ -342,9 +348,15 @@ export function adaptPlaywrightReport(
       ? report.stats.duration
       : null;
 
+  const rootDir =
+    typeof report.config?.rootDir === 'string' && report.config.rootDir.length > 0
+      ? toPosixPath(sanitizeDisplayText(report.config.rootDir))
+      : null;
+
   return {
     startTime,
     reportDurationMs,
+    rootDir,
     projects: Array.from(projectSet).sort(),
     globalErrorSummaries,
     tests,

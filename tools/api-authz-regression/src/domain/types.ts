@@ -1,6 +1,6 @@
-export const REPORT_SCHEMA_VERSION = '1.0.0';
+export const REPORT_SCHEMA_VERSION = '1.1.0';
 export const TOOL_NAME = 'api-authz-regression';
-export const TOOL_VERSION = '0.1.0';
+export const TOOL_VERSION = '0.1.1';
 
 export type AllowedEnvironment =
   'local' | 'dev' | 'development' | 'test' | 'ci' | 'staging' | 'sandbox';
@@ -85,6 +85,12 @@ export interface ResourceDefinition {
   tags?: string[];
   metadata?: Record<string, unknown>;
   parameters?: ResourceParameters;
+  /**
+   * Query/header/body parameters exactly as written in the policy (with ${VAR} placeholders
+   * unresolved). Used for display surfaces (plan output, reproduction hints) so environment
+   * values never have to be rendered.
+   */
+  parameterTemplates?: ResourceParameters;
 }
 
 export interface JsonEqualsAssertion {
@@ -133,6 +139,8 @@ export interface SafetyConfig {
   rateLimitRps?: number;
   maxResponseBytes: number;
   tls?: TlsConfig;
+  /** Hosts the policy author asserts are non-production despite a production-looking name. */
+  nonProductionHostOverrides?: string[];
 }
 
 export interface LifecycleStep {
@@ -220,11 +228,22 @@ export interface ResolvedTestCase {
   queryParams: Record<string, string>;
   extraHeaders: Record<string, string>;
   requestBody?: unknown;
+  /** Placeholder (unresolved) forms used only for display; never sent on the wire. */
+  templateQueryParams?: Record<string, string>;
+  templateHeaders?: Record<string, string>;
+  templateBody?: unknown;
   operationId: string | null;
   expectedDecision: ExpectedDecision;
   expectedStatus: number[];
   inferredCategory: AuthorizationCategory;
   assertions: PolicyAssertions;
+}
+
+export interface RedirectHop {
+  /** Status code of the redirect response. */
+  status: number;
+  /** Same-origin path the redirect pointed at (query values redacted). */
+  location: string;
 }
 
 export interface ExecutedTestResult {
@@ -250,6 +269,12 @@ export interface ExecutedTestResult {
   reason: string;
   reproductionHint: string;
   responseTruncated: boolean;
+  /** Status of the first response, before any redirect was followed (schema 1.1.0). */
+  initialStatus?: number | null;
+  /** Redirect hops that were followed, in order (schema 1.1.0). Absent when none. */
+  redirectChain?: RedirectHop[];
+  /** True when the request was retried once after re-authenticating the actor (schema 1.1.0). */
+  reauthenticated?: boolean;
 }
 
 export interface UncoveredOperationEntry {

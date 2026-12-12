@@ -1,6 +1,6 @@
-export const REPORT_SCHEMA_VERSION = '1.0.0';
+export const REPORT_SCHEMA_VERSION = '1.1.0';
 export const TOOL_NAME = 'api-concurrency-invariant-tester';
-export const TOOL_VERSION = '0.1.0';
+export const TOOL_VERSION = '0.1.1';
 
 export type AllowedEnvironment =
   'local' | 'dev' | 'development' | 'test' | 'ci' | 'staging' | 'sandbox';
@@ -50,6 +50,8 @@ export interface SafetyConfig {
   maxWorkers: number;
   maxTotalRequests: number;
   maxResponseBytes: number;
+  /** Exact hostnames the policy author asserts are NOT production despite matching the name heuristic. */
+  nonProductionHosts?: string[];
   tls?: TlsConfig;
 }
 
@@ -164,6 +166,8 @@ export interface ConcurrencyControlConfig {
   interTrialDelayMs: number;
   requestTimeoutMs: number;
   trialTimeoutMs: number;
+  /** Deadline for every participant to be staged (connected / prefix sent) before release. */
+  barrierTimeoutMs: number;
 }
 
 export type InvariantRuleConfig =
@@ -175,27 +179,28 @@ export type InvariantRuleConfig =
       type: 'numeric-minimum';
       source?: 'finalState' | 'initialState';
       path: string;
-      minimum: number;
+      /** A number, or a numeric string for values that need exact decimal precision. */
+      minimum: number | string;
     }
   | {
       name: string;
       type: 'numeric-maximum';
       source?: 'finalState' | 'initialState';
       path: string;
-      maximum: number;
+      maximum: number | string;
     }
   | {
       name: string;
       type: 'numeric-equals';
       source?: 'finalState' | 'initialState';
       path: string;
-      expected: number;
+      expected: number | string;
     }
   | {
       name: string;
       type: 'balance-conservation';
       path: string;
-      deltaPerAcceptedOperation: number;
+      deltaPerAcceptedOperation: number | string;
     }
   | {
       name: string;
@@ -284,6 +289,8 @@ export interface OperationRecord {
   extracted: Record<string, unknown>;
   reconciledOutcome?: ReconciledOutcome;
   errorSummary?: string;
+  /** True when the request was never released to the server (release barrier did not form). */
+  notSent?: boolean;
 }
 
 export interface StateSnapshotRecord {
@@ -303,6 +310,8 @@ export interface InvariantCheckResult {
   expected: string;
   actual: string;
   message: string;
+  /** Set when the rule passed only because there was nothing to check (e.g. zero accepted operations). */
+  vacuous?: boolean;
 }
 
 export type TrialVerdict =
@@ -315,6 +324,15 @@ export interface TrialRecord {
   durationMs: number;
   releaseMode: ReleaseMode;
   clientStartSkewMs: number;
+  /**
+   * Measured spread (max - min) of the moments the final request bytes were handed to the
+   * kernel, worst iteration of the trial. null when nothing was released.
+   */
+  clientReleaseSpreadMs?: number | null;
+  /** Whether the release barrier formed for every iteration of this trial. */
+  barrierStatus?: 'formed' | 'not_formed' | 'disabled';
+  barrierNote?: string;
+  warnings?: string[];
   preconditionStatus: 'passed' | 'failed' | 'not_configured';
   initialState?: StateSnapshotRecord;
   operations: OperationRecord[];
@@ -394,12 +412,16 @@ export interface RaceReport {
     failedTrials: number;
     preconditionFailures: number;
     inconclusiveTrials: number;
+    barrierNotFormedTrials?: number;
+    notSentOperations?: number;
     successfulTrialRatePercent: number;
     reconciliationSuccessRatePercent: number | null;
   };
   timing: {
     meanStartSkewMs: number | null;
     maxStartSkewMs: number | null;
+    meanReleaseSpreadMs?: number | null;
+    maxReleaseSpreadMs?: number | null;
     operationLatencyMs: LatencyDistribution;
     note: string;
   };
@@ -422,6 +444,7 @@ export interface ComparisonReport {
     violationRatePercent: number;
     serverErrorRatePercent: number;
     p95LatencyMs: number | null;
+    schemaVersion?: string;
   };
   current: {
     scenarioId: string;
@@ -430,6 +453,7 @@ export interface ComparisonReport {
     violationRatePercent: number;
     serverErrorRatePercent: number;
     p95LatencyMs: number | null;
+    schemaVersion?: string;
   };
   deltas: {
     violationRateDeltaPercent: number;
@@ -447,6 +471,8 @@ export interface SuiteScenarioReportEntry {
   durationMs: number;
   totalHttpRequests: number;
   report: RaceReport;
+  /** Set when the scenario could not be executed (e.g. auth failure); report is then empty. */
+  error?: string;
 }
 
 export interface SuiteRaceReport {
@@ -466,5 +492,6 @@ export interface SuiteRaceReport {
     totalDurationMs: number;
   };
   scenarios: SuiteScenarioReportEntry[];
+  warnings?: string[];
   qualityGate: QualityGateResult;
 }

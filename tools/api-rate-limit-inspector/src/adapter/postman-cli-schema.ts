@@ -41,9 +41,39 @@ const PostmanCliRequestSchema = z.object({
   method: z.string().nullish(),
 });
 
+const PostmanCliErrorObjectSchema = z.object({
+  name: z.string().nullish(),
+  message: z.string().nullish(),
+  code: z.union([z.string(), z.number()]).nullish(),
+  source: z.string().nullish(),
+});
+
 export const PostmanCliExecutionSchema = z.object({
   id: z.string().nullish(),
   iteration: z.number().int().min(0).nullish(),
+  /** Native "postman collection run -r json" structure: 0-based iteration index. */
+  iterationCount: z.number().int().min(0).nullish(),
+  /** Native structure: the request as sent (id, name, url, method, headers). */
+  requestExecuted: z
+    .object({
+      id: z.string().nullish(),
+      name: z.string().nullish(),
+      url: z.unknown().nullish(),
+      method: z.string().nullish(),
+    })
+    .nullish(),
+  /** Native structure: test results ({ name, status: "passed" | "failed" | "skipped", error }). */
+  tests: z
+    .array(
+      z.object({
+        name: z.string().nullish(),
+        status: z.string().nullish(),
+        error: z.unknown().nullish(),
+      }),
+    )
+    .nullish(),
+  /** Native structure: request/script errors ({ code, name, message, source }). */
+  errors: z.array(z.unknown()).nullish(),
   cursor: z
     .object({
       position: z.number().int().min(0).nullish(),
@@ -70,23 +100,8 @@ export const PostmanCliExecutionSchema = z.object({
     .nullish(),
   timestamp: z.union([z.number(), z.string()]).nullish(),
   startTime: z.union([z.number(), z.string()]).nullish(),
-  requestError: z
-    .object({
-      name: z.string().nullish(),
-      message: z.string().nullish(),
-      code: z.string().nullish(),
-    })
-    .nullish(),
-  error: z
-    .union([
-      z.string(),
-      z.object({
-        name: z.string().nullish(),
-        message: z.string().nullish(),
-        code: z.string().nullish(),
-      }),
-    ])
-    .nullish(),
+  requestError: PostmanCliErrorObjectSchema.nullish(),
+  error: z.union([z.string(), PostmanCliErrorObjectSchema]).nullish(),
   assertions: z
     .array(
       z.object({
@@ -122,6 +137,20 @@ export const PostmanCliReportSchema = z.object({
     })
     .nullish(),
   run: z.object({
+    /** Native structure: collection identity and run timings. */
+    meta: z
+      .object({
+        collectionId: z.string().nullish(),
+        collectionName: z.string().nullish(),
+        environmentId: z.string().nullish(),
+        environmentName: z.string().nullish(),
+        started: z.union([z.number(), z.string()]).nullish(),
+        completed: z.union([z.number(), z.string()]).nullish(),
+        duration: z.number().nullish(),
+      })
+      .nullish(),
+    summary: z.record(z.string(), z.unknown()).nullish(),
+    runError: z.unknown().nullish(),
     stats: z.record(z.string(), z.unknown()).nullish(),
     timings: z
       .object({
@@ -135,6 +164,7 @@ export const PostmanCliReportSchema = z.object({
   error: z.unknown().nullish(),
 });
 
+export { PostmanCliErrorObjectSchema };
 export type RawPostmanCliReport = z.infer<typeof PostmanCliReportSchema>;
 
 export function validatePostmanCliJsonReport(rawData: unknown): RawPostmanCliReport {

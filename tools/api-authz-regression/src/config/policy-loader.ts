@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'yaml';
 import { collectDynamicAuthEnvVars } from '../auth/auth-provider.js';
@@ -10,18 +11,112 @@ import type {
   ResourceDefinition,
 } from '../domain/types.js';
 import { DEFAULT_POLICY_MAX_BYTES, readBoundedTextFile } from '../input/file-reader.js';
-import { looksLikeLiteralSecret, SENSITIVE_HEADER_NAMES } from '../security/redaction.js';
-import { resolveEnvPlaceholders, type EnvResolutionContext } from './env-resolver.js';
-import { AllowedEnvironmentSchema, RawPolicyDocumentSchema } from './policy-schema.js';
+import {
+  isSecretLikeName,
+  looksLikeLiteralSecret,
+  SENSITIVE_HEADER_NAMES,
+  stripUrlCredentials,
+} from '../security/redaction.js';
+import { looksLikeProductionHostname } from '../security/safety-guards.js';
+import {
+  collectEnvRefsFromString,
+  resolveEnvPlaceholders,
+  type EnvResolutionContext,
+} from './env-resolver.js';
+import {
+  AllowedEnvironmentSchema,
+  PolicyFragmentSchema,
+  RawPolicyDocumentSchema,
+} from './policy-schema.js';
 
-export interface LoadedPolicyResult {
-  resolvedPath: string;
-  fileName: string;
+export interface ParsedPolicyResult {
   policy: AuthzPolicyDocument;
   requiredEnvVars: string[];
+  /**
+   * Environment values that were substituted into request query/header/body positions (or whose
+   * variable name looks like a credential). They are masked in every report surface.
+   */
+  sensitiveValues: string[];
 }
 
-function assertNotProductionEnvironment(rawEnv: string, baseUrl: string): void {
+export interface LoadedPolicyResult extends ParsedPolicyResult {
+  resolvedPath: string;
+  fileName: string;
+  /** Absolute paths of every file read through `includes` (protected from output overwrite). */
+  includedPaths: string[];
+}
+
+function hasOwnEntry<T>(map: Record<string, T>, key: string): boolean {
+  return Object.hasOwn(map, key);
+}
+
+function assertNoUrlCredentials(rawUrl: string, label: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return; // reported later by the URL safety pre-flight with a precise message
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new CliUsageError(
+      `Safety refusal: ${label} must not embed credentials (user:password@host). Remove the userinfo and configure the credentials as actor auth (e.g. type: basic with usernameEnv/passwordEnv).`,
+    );
+  }
+}
+
+/** Resolves ${VAR} placeholders and records which substituted values must be treated as secret. */
+class TrackingEnvResolver {
+  readonly sensitive = new Set<string>();
+
+  constructor(
+    private readonly ctx: EnvResolutionContext,
+    private readonly deferred: ReadonlySet<string>,
+  ) {}
+
+  resolve(raw: string, position: 'path' | 'other'): string {
+    const names = new Set<string>();
+    collectEnvRefsFromString(raw, names);
+    for (const name of names) {
+      const value = this.ctx.env[name];
+      if (value && (position === 'other' || isSecretLikeName(name))) {
+        this.sensitive.add(value);
+      }
+    }
+    return resolveEnvPlaceholders(raw, this.ctx, this.deferred);
+  }
+
+  resolveDeep(val: unknown): unknown {
+    if (typeof val === 'string') {
+      return this.resolve(val, 'other');
+    }
+    if (Array.isArray(val)) {
+      return val.map((el) => this.resolveDeep(el));
+    }
+    if (val !== null && typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = this.resolveDeep(v);
+      }
+      return out;
+    }
+    return val;
+  }
+
+  resolveRecord(record: Record<string, string> | undefined): Record<string, string> | undefined {
+    if (record === undefined) return undefined;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(record)) {
+      out[k] = this.resolve(v, 'other');
+    }
+    return out;
+  }
+}
+
+function assertNotProductionEnvironment(
+  rawEnv: string,
+  baseUrl: string,
+  overrides: readonly string[],
+): void {
   const envLower = rawEnv.trim().toLowerCase();
   if (/^prod(?:uction)?(?:[-_].*)?$/.test(envLower)) {
     throw new CliUsageError(
@@ -39,11 +134,13 @@ function assertNotProductionEnvironment(rawEnv: string, baseUrl: string): void {
   try {
     parsedHost = new URL(baseUrl).hostname.toLowerCase();
   } catch {
-    throw new CliUsageError(`Invalid target.baseUrl "${baseUrl}". Expected valid http(s) URL.`);
-  }
-  if (/(?:^|\.)(?:prod|production)(?:\.|$)/i.test(parsedHost)) {
     throw new CliUsageError(
-      `Safety refusal: hostname "${parsedHost}" matches production naming pattern.`,
+      `Invalid target.baseUrl "${stripUrlCredentials(baseUrl)}". Expected valid http(s) URL.`,
+    );
+  }
+  if (looksLikeProductionHostname(parsedHost) && !overrides.includes(parsedHost)) {
+    throw new CliUsageError(
+      `Safety refusal: hostname "${parsedHost}" matches production naming pattern. If this host is genuinely non-production, list it under "safety.nonProductionHostOverrides".`,
     );
   }
 }
@@ -79,31 +176,10 @@ function collectSetupExtractedVars(setupSteps?: LifecycleStep[]): Set<string> {
   return out;
 }
 
-function resolveBodyEnvPlaceholders(
-  val: unknown,
-  ctx: EnvResolutionContext,
-  deferredVars: ReadonlySet<string>,
-): unknown {
-  if (typeof val === 'string') {
-    return resolveEnvPlaceholders(val, ctx, deferredVars);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => resolveBodyEnvPlaceholders(el, ctx, deferredVars));
-  }
-  if (val !== null && typeof val === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      out[k] = resolveBodyEnvPlaceholders(v, ctx, deferredVars);
-    }
-    return out;
-  }
-  return val;
-}
-
 function parseValidatedObjectPolicy(
   rawData: unknown,
   env: Record<string, string | undefined>,
-): { policy: AuthzPolicyDocument; requiredEnvVars: string[] } {
+): ParsedPolicyResult {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) {
     throw new InputFileError('Invalid policy: expected a YAML/JSON object.');
   }
@@ -129,43 +205,38 @@ function parseValidatedObjectPolicy(
   const envCtx: EnvResolutionContext = { env, missingVars: new Set<string>() };
   const resolvedBaseUrl = resolveEnvPlaceholders(rawPolicy.target.baseUrl, envCtx).trim();
 
-  const cleanSetup: LifecycleStep[] | undefined = rawPolicy.setup?.map((s) => {
-    if (!rawPolicy.actors[s.actor]) {
-      throw new CliUsageError(`Setup step "${s.id}" references unknown actor "${s.actor}".`);
-    }
-    return {
-      id: s.id,
-      actor: s.actor,
-      ...(s.operationId !== undefined ? { operationId: s.operationId } : {}),
-      ...(s.method !== undefined ? { method: s.method } : {}),
-      ...(s.path !== undefined ? { path: s.path } : {}),
-      ...(s.headers !== undefined ? { headers: s.headers } : {}),
-      ...(s.query !== undefined ? { query: s.query } : {}),
-      ...(s.body !== undefined ? { body: s.body } : {}),
-      ...(s.expectedStatus !== undefined ? { expectedStatus: s.expectedStatus } : {}),
-      ...(s.extract !== undefined ? { extract: s.extract } : {}),
-    };
-  });
+  // Variables produced by setup `extract` are resolved at run time, not from the environment.
+  const setupVars = collectSetupExtractedVars(rawPolicy.setup as LifecycleStep[] | undefined);
+  const tracker = new TrackingEnvResolver(envCtx, setupVars);
 
-  const cleanTeardown: LifecycleStep[] | undefined = rawPolicy.teardown?.map((s) => {
-    if (!rawPolicy.actors[s.actor]) {
-      throw new CliUsageError(`Teardown step "${s.id}" references unknown actor "${s.actor}".`);
-    }
-    return {
-      id: s.id,
-      actor: s.actor,
-      ...(s.operationId !== undefined ? { operationId: s.operationId } : {}),
-      ...(s.method !== undefined ? { method: s.method } : {}),
-      ...(s.path !== undefined ? { path: s.path } : {}),
-      ...(s.headers !== undefined ? { headers: s.headers } : {}),
-      ...(s.query !== undefined ? { query: s.query } : {}),
-      ...(s.body !== undefined ? { body: s.body } : {}),
-      ...(s.expectedStatus !== undefined ? { expectedStatus: s.expectedStatus } : {}),
-      ...(s.extract !== undefined ? { extract: s.extract } : {}),
-    };
-  });
+  const cleanLifecycle = (
+    steps: typeof rawPolicy.setup,
+    kind: 'Setup' | 'Teardown',
+  ): LifecycleStep[] | undefined =>
+    steps?.map((s) => {
+      if (!hasOwnEntry(rawPolicy.actors, s.actor)) {
+        throw new CliUsageError(`${kind} step "${s.id}" references unknown actor "${s.actor}".`);
+      }
+      // ${ENV} placeholders are resolved here exactly like resource parameters; names produced
+      // by setup `extract` stay as placeholders until the step runs.
+      const headers = tracker.resolveRecord(s.headers);
+      const query = tracker.resolveRecord(s.query);
+      return {
+        id: s.id,
+        actor: s.actor,
+        ...(s.operationId !== undefined ? { operationId: s.operationId } : {}),
+        ...(s.method !== undefined ? { method: s.method } : {}),
+        ...(s.path !== undefined ? { path: tracker.resolve(s.path, 'path') } : {}),
+        ...(headers !== undefined ? { headers } : {}),
+        ...(query !== undefined ? { query } : {}),
+        ...(s.body !== undefined ? { body: tracker.resolveDeep(s.body) } : {}),
+        ...(s.expectedStatus !== undefined ? { expectedStatus: s.expectedStatus } : {}),
+        ...(s.extract !== undefined ? { extract: s.extract } : {}),
+      };
+    });
 
-  const setupVars = collectSetupExtractedVars(cleanSetup);
+  const cleanSetup = cleanLifecycle(rawPolicy.setup, 'Setup');
+  const cleanTeardown = cleanLifecycle(rawPolicy.teardown, 'Teardown');
 
   const seenPolicyIds = new Set<string>();
   for (const rule of rawPolicy.policies) {
@@ -177,7 +248,7 @@ function parseValidatedObjectPolicy(
 
   const resolvedResources: Record<string, ResourceDefinition> = {};
   for (const [resId, res] of Object.entries(rawPolicy.resources)) {
-    if (res.ownerActor && !rawPolicy.actors[res.ownerActor]) {
+    if (res.ownerActor && !hasOwnEntry(rawPolicy.actors, res.ownerActor)) {
       throw new CliUsageError(
         `Resource "${resId}" references unknown ownerActor "${res.ownerActor}".`,
       );
@@ -195,7 +266,7 @@ function parseValidatedObjectPolicy(
     if (res.parameters) {
       const pathParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.path ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
+        const resolved = tracker.resolve(v, 'path');
         if (looksLikeLiteralSecret(resolved)) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.path.${k}" resolved to a secret literal.`,
@@ -205,7 +276,7 @@ function parseValidatedObjectPolicy(
       }
       const queryParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.query ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
+        const resolved = tracker.resolve(v, 'other');
         if (looksLikeLiteralSecret(resolved)) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.query.${k}" resolved to a secret literal.`,
@@ -215,7 +286,7 @@ function parseValidatedObjectPolicy(
       }
       const headerParams: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.parameters.headers ?? {})) {
-        const resolved = resolveEnvPlaceholders(v, envCtx, setupVars);
+        const resolved = tracker.resolve(v, 'other');
         if (looksLikeLiteralSecret(resolved) || SENSITIVE_HEADER_NAMES.has(k.toLowerCase())) {
           throw new CliUsageError(
             `Resource "${resId}.parameters.headers.${k}" cannot contain credentials or sensitive auth headers; configure actor auth instead.`,
@@ -228,27 +299,41 @@ function parseValidatedObjectPolicy(
         query: queryParams,
         headers: headerParams,
         ...(res.parameters.body !== undefined
-          ? { body: resolveBodyEnvPlaceholders(res.parameters.body, envCtx, setupVars) }
+          ? { body: tracker.resolveDeep(res.parameters.body) }
           : {}),
+      };
+      // Raw (placeholder) forms are kept for display so resolved values never need rendering.
+      nextRes.parameterTemplates = {
+        ...(res.parameters.query !== undefined ? { query: res.parameters.query } : {}),
+        ...(res.parameters.headers !== undefined ? { headers: res.parameters.headers } : {}),
+        ...(res.parameters.body !== undefined ? { body: res.parameters.body } : {}),
       };
     }
     resolvedResources[resId] = nextRes;
   }
 
   // Validate policy references to actors, roles, resources
+  // When no `roles` map is declared, the roles assigned to actors are implicitly defined.
+  const knownRoles = new Set<string>(Object.keys(rawPolicy.roles));
+  if (knownRoles.size === 0) {
+    for (const actor of Object.values(rawPolicy.actors)) {
+      for (const roleName of actor.roles) knownRoles.add(roleName);
+    }
+  }
+
   const cleanPolicies: PolicyRuleDefinition[] = rawPolicy.policies.map((r) => {
     for (const actorId of r.actors ?? []) {
-      if (!rawPolicy.actors[actorId]) {
+      if (!hasOwnEntry(rawPolicy.actors, actorId)) {
         throw new CliUsageError(`Policy "${r.id}" references unknown actor "${actorId}".`);
       }
     }
     for (const roleId of r.roles ?? []) {
-      if (!rawPolicy.roles[roleId]) {
+      if (!knownRoles.has(roleId)) {
         throw new CliUsageError(`Policy "${r.id}" references unknown role "${roleId}".`);
       }
     }
     for (const resId of r.resources) {
-      if (!resolvedResources[resId]) {
+      if (!hasOwnEntry(resolvedResources, resId)) {
         throw new CliUsageError(`Policy "${r.id}" references unknown resource "${resId}".`);
       }
     }
@@ -288,7 +373,7 @@ function parseValidatedObjectPolicy(
   // Validate actor role references exist in roles (if roles map non-empty or implicit role allowed -> auto-register? Strict check!)
   for (const [actorId, actor] of Object.entries(rawPolicy.actors)) {
     for (const roleName of actor.roles) {
-      if (Object.keys(rawPolicy.roles).length > 0 && !rawPolicy.roles[roleName]) {
+      if (Object.keys(rawPolicy.roles).length > 0 && !hasOwnEntry(rawPolicy.roles, roleName)) {
         throw new CliUsageError(
           `Actor "${actorId}" assigns undefined role "${roleName}". Declare it under "roles".`,
         );
@@ -298,6 +383,13 @@ function parseValidatedObjectPolicy(
 
   const normalizedAllowedHosts = rawPolicy.safety.allowedHosts.map((h) =>
     resolveEnvPlaceholders(h, envCtx).trim().toLowerCase(),
+  );
+
+  const normalizedProdOverrides = (rawPolicy.safety.nonProductionHostOverrides ?? []).map((h) =>
+    resolveEnvPlaceholders(h, envCtx)
+      .trim()
+      .replace(/^\[|\]$/g, '')
+      .toLowerCase(),
   );
 
   const cleanRoles: AuthzPolicyDocument['roles'] = {};
@@ -388,6 +480,9 @@ function parseValidatedObjectPolicy(
             },
           }
         : {}),
+      ...(normalizedProdOverrides.length > 0
+        ? { nonProductionHostOverrides: normalizedProdOverrides }
+        : {}),
     },
     conflictStrategy: rawPolicy.conflictStrategy,
     roles: cleanRoles,
@@ -412,16 +507,32 @@ function parseValidatedObjectPolicy(
     );
   }
 
-  assertNotProductionEnvironment(rawPolicy.target.environment, resolvedBaseUrl);
+  assertNoUrlCredentials(resolvedBaseUrl, 'target.baseUrl');
+  for (const [actorId, actor] of Object.entries(cleanActors)) {
+    if (actor.auth.type === 'oauth2ClientCredentials') {
+      assertNoUrlCredentials(actor.auth.tokenUrl, `actors.${actorId}.auth.tokenUrl`);
+    } else if (actor.auth.type === 'login') {
+      assertNoUrlCredentials(actor.auth.url, `actors.${actorId}.auth.url`);
+    }
+  }
+  assertNotProductionEnvironment(
+    rawPolicy.target.environment,
+    resolvedBaseUrl,
+    normalizedProdOverrides,
+  );
 
-  return { policy: normalizedPolicy, requiredEnvVars };
+  return {
+    policy: normalizedPolicy,
+    requiredEnvVars,
+    sensitiveValues: Array.from(tracker.sensitive),
+  };
 }
 
 export function parsePolicyContent(
   rawText: string,
   sourceLabel: string,
   env: Record<string, string | undefined> = process.env,
-): { policy: AuthzPolicyDocument; requiredEnvVars: string[] } {
+): ParsedPolicyResult {
   let rawData: unknown;
   try {
     rawData = yaml.parse(rawText, { maxAliasCount: 250, uniqueKeys: true });
@@ -431,6 +542,19 @@ export function parsePolicyContent(
     );
   }
   return parseValidatedObjectPolicy(rawData, env);
+}
+
+function realPathOrSelf(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isInsideDirectory(candidate: string, directory: string): boolean {
+  const rel = path.relative(directory, candidate);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function mergePolicyFragment(
@@ -446,7 +570,7 @@ function mergePolicyFragment(
           ? (target[mapKey] as Record<string, unknown>)
           : {};
       for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
-        if (k in existingMap) {
+        if (Object.hasOwn(existingMap, k)) {
           throw new CliUsageError(
             `Included policy "${fragmentLabel}" duplicates "${mapKey}.${k}".`,
           );
@@ -484,19 +608,26 @@ export function loadPolicyFile(
   }
 
   const rootObj = { ...(rootData as Record<string, unknown>) };
-  const includedPaths: string[] = [loaded.resolvedPath];
+  const includedPaths: string[] = [];
   const rawIncludes = rootObj['includes'];
   if (Array.isArray(rawIncludes) && rawIncludes.length > 0) {
     if (rawIncludes.length > 20) {
       throw new InputFileError('Policy includes cannot exceed 20 files.');
     }
     const baseDir = path.dirname(loaded.resolvedPath);
+    const realBaseDir = realPathOrSelf(baseDir);
     const seen = new Set<string>([loaded.resolvedPath]);
     for (const entry of rawIncludes) {
       if (typeof entry !== 'string' || !entry.trim() || entry.includes('\0')) {
         throw new InputFileError('Invalid path entry inside policy "includes".');
       }
       const incPath = path.resolve(baseDir, entry);
+      // Includes are confined to the directory tree of the root policy file.
+      if (path.isAbsolute(entry) || !isInsideDirectory(realPathOrSelf(incPath), realBaseDir)) {
+        throw new InputFileError(
+          `Policy include "${entry}" must be a relative path inside the policy directory.`,
+        );
+      }
       if (seen.has(incPath)) {
         throw new InputFileError(`Cyclic or duplicate policy include detected: "${entry}".`);
       }
@@ -515,6 +646,19 @@ export function loadPolicyFile(
           `Invalid included policy "${entry}": expected a YAML/JSON object.`,
         );
       }
+      if (Object.hasOwn(fragData, 'includes')) {
+        throw new InputFileError(
+          `Invalid included policy "${entry}": nested "includes" are not supported; list every file in the root policy.`,
+        );
+      }
+      const fragCheck = PolicyFragmentSchema.safeParse(fragData);
+      if (!fragCheck.success) {
+        const first = fragCheck.error.issues[0];
+        const loc = first && first.path.length > 0 ? `${first.path.join('.')}: ` : '';
+        throw new InputFileError(
+          `Invalid included policy "${entry}" (${loc}${first?.message ?? 'schema validation failed'}). Included files may only define roles, actors, resources, policies, setup and teardown.`,
+        );
+      }
       mergePolicyFragment(rootObj, fragData as Record<string, unknown>, entry);
       includedPaths.push(fragLoaded.resolvedPath);
     }
@@ -527,5 +671,7 @@ export function loadPolicyFile(
     fileName: loaded.fileName,
     policy: parsed.policy,
     requiredEnvVars: parsed.requiredEnvVars,
+    sensitiveValues: parsed.sensitiveValues,
+    includedPaths,
   };
 }

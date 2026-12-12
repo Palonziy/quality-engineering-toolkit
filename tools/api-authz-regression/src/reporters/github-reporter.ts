@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import type { AuthzRegressionReport } from '../domain/types.js';
+import { sanitizeText } from '../security/redaction.js';
 
 export const STICKY_COMMENT_MARKER = '<!-- api-authz-regression -->';
 
 function escapeWorkflowMessage(value: string): string {
-  return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  return sanitizeText(value).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 }
 
 function escapeWorkflowProperty(value: string): string {

@@ -7,5 +7,6 @@ pub use loader::{
 pub use schema::{
     CustomRuleConfig, DetectorsConfig, ExclusionConfig, FormatTogglesConfig,
     GovernancePolicyConfig, PiiDetectorConfig, PolicyConfig, PolicyRedactionAction, RedactionMode,
-    RedactionPolicyConfig, ScanLimitsConfig, SeverityThresholdConfig, UninspectedMediaMode,
+    RedactionPolicyConfig, ResidualMode, ScanLimitsConfig, SeverityThresholdConfig,
+    UninspectedMediaMode,
 };

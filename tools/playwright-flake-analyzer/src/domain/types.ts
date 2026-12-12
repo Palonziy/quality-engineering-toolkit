@@ -1,4 +1,4 @@
-export const REPORT_SCHEMA_VERSION = '1.1.0';
+export const REPORT_SCHEMA_VERSION = '1.2.0';
 
 export type LogicalTestOutcome =
   'passed' | 'flaky' | 'failed' | 'expected_failure' | 'skipped' | 'interrupted' | 'inconclusive';
@@ -63,6 +63,11 @@ export interface NormalizedTestCase {
 export interface NormalizedReport {
   startTime: string | null;
   reportDurationMs: number | null;
+  /**
+   * Playwright `config.rootDir` (POSIX separators). Test file paths are relative to it. Used
+   * only to derive repository-relative paths; never copied into generated reports.
+   */
+  rootDir?: string | null;
   projects: string[];
   globalErrorSummaries: string[];
   tests: NormalizedTestCase[];
@@ -148,6 +153,11 @@ export interface ChronicFlakyTestTrend {
 }
 
 export interface HistoryRunSummary {
+  /**
+   * Stable identity of the analysed run (report start time, filters and outcomes). Recording
+   * the same run twice is a no-op. `null` when the report carries no start time.
+   */
+  runId?: string | null;
   recordedAt: string;
   flakyRatePercent: number;
   failureRatePercent: number;
@@ -195,6 +205,16 @@ export interface QualityGateConfig {
   maxFailedCount?: number;
   failOnInterrupted?: boolean;
   failOnInconclusive?: boolean;
+  /**
+   * When any gate is configured, a run with zero executed tests fails the gate unless this
+   * is `true`.
+   */
+  allowEmpty?: boolean;
+  /**
+   * When any gate is configured, top-level global errors in the report fail the gate unless
+   * this is `true`.
+   */
+  allowGlobalErrors?: boolean;
 }
 
 export interface QualityGateCheck {
@@ -222,6 +242,13 @@ export interface AnalysisOptions {
   tagFilter?: string[];
   baselineData?: unknown;
   baselineSource?: string;
+  /**
+   * Directory that reported paths should be made relative to (repository root). When the
+   * report's `config.rootDir` lies inside it, `input.pathPrefix` is derived automatically.
+   */
+  workspaceDir?: string;
+  /** Explicit repository-relative directory of the Playwright `rootDir`; overrides derivation. */
+  pathPrefix?: string;
 }
 
 export interface AnalysisReport {
@@ -237,6 +264,12 @@ export interface AnalysisReport {
     globalErrorCount: number;
     globalErrors: string[];
     redactionApplied: boolean;
+    /**
+     * Repository-relative directory of Playwright's `rootDir` (`""` when they are the same
+     * directory, `null` when unknown). Test `file` values are relative to `rootDir`; GitHub
+     * annotations prepend this prefix so they attach to files in the repository.
+     */
+    pathPrefix: string | null;
     filtersApplied: {
       projects: string[];
       tags: string[];

@@ -1,10 +1,16 @@
 import { z } from 'zod';
 import { adaptPlaywrightReport } from '../adapter/playwright-adapter.js';
-import { PlaywrightJsonReportSchema } from '../adapter/playwright-schema.js';
+import { tryParsePlaywrightJsonReport } from '../adapter/playwright-schema.js';
 import { InputFileError } from '../domain/errors.js';
 import type { AnalyzedTestCase, BaselineComparison } from '../domain/types.js';
 import { classifyTestCase } from './classifier.js';
 import { compareCodeUnits } from './metrics.js';
+import { matchesReportedFile, normalizePathPrefix } from './path-prefix.js';
+
+export interface BaselineCompareOptions {
+  /** Playwright `config.rootDir` of the current report, used to accept repository-relative quarantine paths. */
+  rootDir?: string | null;
+}
 
 const QuarantineEntrySchema = z.union([
   z.string().min(1),
@@ -112,7 +118,7 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
           rule.testKey = entry.testKey;
           index.flakyKeys.add(entry.testKey);
         }
-        const file = entry.file ? toPosix(entry.file) : '';
+        const file = entry.file ? normalizePathPrefix(entry.file) : '';
         const title = entry.fullTitle ?? entry.title ?? '';
         const proj = entry.projectName ?? entry.project ?? '';
         if (file) rule.file = file;
@@ -121,7 +127,11 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
 
         if (file && title && proj) {
           index.flakyFingerprints.add(makeFingerprint(file, title, proj));
-        } else if (rule.file || rule.title || rule.project) {
+        }
+        // Always keep the selector as a rule as well: the fingerprint only matches the full
+        // title verbatim, while the rule also matches the short title of a describe-nested test
+        // and repository-relative file paths.
+        if (rule.file || rule.title || rule.project) {
           index.quarantineRules.push(rule);
         }
       }
@@ -130,9 +140,9 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
   }
 
   // 3. Check if it is a raw Playwright JSONReport
-  const rawPlaywright = PlaywrightJsonReportSchema.safeParse(rawBaseline);
-  if (rawPlaywright.success) {
-    const normalized = adaptPlaywrightReport(rawPlaywright.data, { redact: true });
+  const rawPlaywright = tryParsePlaywrightJsonReport(rawBaseline);
+  if (rawPlaywright !== null) {
+    const normalized = adaptPlaywrightReport(rawPlaywright, { redact: true });
     for (const tc of normalized.tests) {
       const classified = classifyTestCase(tc);
       const fp = testFingerprint(classified);
@@ -153,7 +163,11 @@ function extractBaselineIndex(rawBaseline: unknown): BaselineIndex {
   );
 }
 
-function matchesQuarantineRule(test: AnalyzedTestCase, rule: QuarantineRule): boolean {
+function matchesQuarantineRule(
+  test: AnalyzedTestCase,
+  rule: QuarantineRule,
+  rootDir: string | null,
+): boolean {
   if (rule.testKey && rule.testKey === test.testKey) {
     return true;
   }
@@ -161,7 +175,7 @@ function matchesQuarantineRule(test: AnalyzedTestCase, rule: QuarantineRule): bo
   if (!hasFieldSelector) {
     return false;
   }
-  if (rule.file && toPosix(test.file) !== rule.file) {
+  if (rule.file && !matchesReportedFile(toPosix(test.file), rule.file, rootDir)) {
     return false;
   }
   if (rule.title && test.fullTitle !== rule.title && test.title !== rule.title) {
@@ -178,19 +192,22 @@ function matchesBaseline(
   keys: Set<string>,
   fingerprints: Set<string>,
   quarantineRules: QuarantineRule[],
+  rootDir: string | null,
 ): boolean {
   if (keys.has(test.testKey) || fingerprints.has(testFingerprint(test))) {
     return true;
   }
-  return quarantineRules.some((rule) => matchesQuarantineRule(test, rule));
+  return quarantineRules.some((rule) => matchesQuarantineRule(test, rule, rootDir));
 }
 
 export function compareAgainstBaseline(
   currentTests: AnalyzedTestCase[],
   rawBaseline: unknown,
   baselineSource: string,
+  options: BaselineCompareOptions = {},
 ): BaselineComparison {
   const index = extractBaselineIndex(rawBaseline);
+  const rootDir = options.rootDir ?? null;
 
   const newFlakyTestKeys: string[] = [];
   const knownFlakyTestKeys: string[] = [];
@@ -204,14 +221,28 @@ export function compareAgainstBaseline(
     currentByFingerprint.set(testFingerprint(test), test);
 
     if (test.outcome === 'flaky') {
-      if (matchesBaseline(test, index.flakyKeys, index.flakyFingerprints, index.quarantineRules)) {
+      if (
+        matchesBaseline(
+          test,
+          index.flakyKeys,
+          index.flakyFingerprints,
+          index.quarantineRules,
+          rootDir,
+        )
+      ) {
         knownFlakyTestKeys.push(test.testKey);
       } else {
         newFlakyTestKeys.push(test.testKey);
       }
     } else if (test.outcome === 'failed') {
       if (
-        !matchesBaseline(test, index.failedKeys, index.failedFingerprints, index.quarantineRules)
+        !matchesBaseline(
+          test,
+          index.failedKeys,
+          index.failedFingerprints,
+          index.quarantineRules,
+          rootDir,
+        )
       ) {
         newFailedTestKeys.push(test.testKey);
       }

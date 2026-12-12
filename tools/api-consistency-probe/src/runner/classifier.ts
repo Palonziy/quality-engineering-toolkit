@@ -1,6 +1,6 @@
 import type { ObservationClassification, ReadProbeConfig } from '../domain/types.js';
 import { formatSafeSummary } from '../security/redaction.js';
-import { evaluateProbeAssertionRules } from './assertions.js';
+import { etagsWeakEqual, evaluateProbeAssertionRules, normalizeEtag } from './assertions.js';
 import { checkMonotonicityRules, type MonotonicityTrackerState } from './monotonicity.js';
 
 export interface ClassificationInput {
@@ -14,6 +14,14 @@ export interface ClassificationInput {
   monotonicState: MonotonicityTrackerState;
   redact: boolean;
   secretValues: string[];
+  /** True when the body was cut at safety.maxResponseBytes. */
+  truncated?: boolean;
+  maxResponseBytes?: number;
+  /**
+   * Conditional-request context. `sentIfNoneMatch` is the validator this request carried;
+   * `staleEtags` holds normalised entity tags of representations already judged stale.
+   */
+  conditional?: { sentIfNoneMatch: string | null; staleEtags: ReadonlySet<string> };
 }
 
 export interface ClassificationOutcome {
@@ -123,13 +131,34 @@ export function classifyProbeResponse(input: ClassificationInput): Classificatio
     };
   }
 
-  // Conditional GET (If-None-Match -> 304 Not Modified) means upstream/CDN still returns cached stale representation
+  // Conditional GET: a 304 says "the representation still has the validator you sent".
   if (!expectedSet.has(status) && status === 304 && probe.consistency.useConditionalEtag) {
+    const sent = input.conditional?.sentIfNoneMatch ?? null;
+    const knownStale =
+      sent !== null && (input.conditional?.staleEtags.has(normalizeEtag(sent)) ?? false);
+    // "etagChanged: true" declares that the write's ETag identifies the PRE-write representation,
+    // in which case an unchanged validator means the read is still stale.
+    const expectsEtagChange = probe.assertions.some((a) => a.etagChanged === true);
+    if (sent !== null && !knownStale && !expectsEtagChange && etagsWeakEqual(sent, initialEtag)) {
+      // The validator is the one the write returned and no read with it was judged stale:
+      // the read model serves exactly the written representation.
+      return {
+        classification: 'CONVERGED',
+        terminal: false,
+        converged: true,
+        detail:
+          'HTTP 304 Not Modified against the ETag returned by the write: the read serves the written representation.',
+        parsedJson,
+        hasValidJson,
+        staleSummary: null,
+      };
+    }
     return {
       classification: 'TRANSIENT_STATUS',
       terminal: false,
       converged: false,
-      detail: 'Received HTTP 304 Not Modified (cached ETag still unchanged).',
+      detail:
+        'Received HTTP 304 Not Modified for a representation already observed as stale (ETag unchanged).',
       parsedJson,
       hasValidJson,
       staleSummary: `HTTP 304 Not Modified (ETag ${headers['etag'] ?? 'unchanged'})`,
@@ -215,8 +244,9 @@ export function classifyProbeResponse(input: ClassificationInput): Classificatio
       classification: 'TERMINAL_MALFORMED_BODY',
       terminal: true,
       converged: false,
-      detail:
-        'Expected JSON body for configured path assertions/extractions, received malformed/empty body.',
+      detail: input.truncated
+        ? `Response body exceeded safety.maxResponseBytes (${String(input.maxResponseBytes ?? 0)} bytes) and was truncated, so the JSON needed by path assertions/extractions could not be parsed. Raise safety.maxResponseBytes or probe a smaller representation.`
+        : 'Expected JSON body for configured path assertions/extractions, received malformed/empty body.',
       parsedJson,
       hasValidJson,
       staleSummary: formatSafeSummary(bodyText, input.redact, input.secretValues),

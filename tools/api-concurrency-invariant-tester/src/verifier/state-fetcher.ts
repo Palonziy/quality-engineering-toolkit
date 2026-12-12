@@ -154,9 +154,9 @@ export async function dispatchSpecRequest(
   ctx: ExecutedRequestContext,
   options: { bypassBudget?: boolean; overrideSignal?: AbortSignal } = {},
 ): Promise<HttpDispatchResult> {
-  if (!options.bypassBudget) {
-    ctx.budget.consume(1);
-  }
+  // Cleanup bypasses the budget limit (it must run even when the budget is exhausted) but
+  // is still counted, so the reported request total includes it.
+  ctx.budget.consume(1, options.bypassBudget ?? false);
   const material = await resolveHttpSpecMaterial(spec, ctx);
   const sig = options.overrideSignal ?? ctx.signal;
   return dispatchPinnedHttpRequest({
@@ -168,7 +168,8 @@ export async function dispatchSpecRequest(
     safety: ctx.policy.safety,
     environment: ctx.policy.target.environment,
     tlsOptions: ctx.tlsOptions,
-    ...(options.bypassBudget ? {} : { budget: ctx.budget }),
+    budget: ctx.budget,
+    ...(options.bypassBudget ? { budgetForce: true } : {}),
     ...(ctx.agent ? { agent: ctx.agent } : {}),
     ...(sig ? { signal: sig } : {}),
   });

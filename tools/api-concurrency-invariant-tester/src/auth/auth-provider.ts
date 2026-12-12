@@ -6,6 +6,7 @@ import {
 import { EXIT_CODES } from '../cli/exit-codes.js';
 import { RaceGuardError } from '../domain/errors.js';
 import type { AuthConfig, RacePolicyDocument } from '../domain/types.js';
+import type { RequestBudget } from '../scheduler/barrier.js';
 import {
   dispatchPinnedHttpRequest,
   loadTlsRequestOptions,
@@ -91,7 +92,13 @@ async function resolveSingleAuth(
   env: Record<string, string | undefined>,
   tlsOptions: LoadedTlsOptions,
   secretSink?: Set<string>,
+  runtime: { budget?: RequestBudget; signal?: AbortSignal } = {},
 ): Promise<ResolvedAuthMaterial> {
+  // Auth requests count against safety.maxTotalRequests and stop when the run is cancelled.
+  const authDispatchExtras = {
+    ...(runtime.budget ? { budget: runtime.budget } : {}),
+    ...(runtime.signal ? { signal: runtime.signal } : {}),
+  };
   const recordSecret = (val: string, list: string[]): void => {
     if (val.length > 0) {
       if (!list.includes(val)) {
@@ -184,7 +191,10 @@ async function resolveSingleAuth(
           form.set('audience', auth.audience);
         }
 
+        runtime.budget?.consume(1);
         const res = await dispatchPinnedHttpRequest({
+          ...authDispatchExtras,
+          safetyLabel: `auth.${name}.tokenUrl`,
           url: auth.tokenUrl,
           method: 'POST',
           headers: {
@@ -291,7 +301,10 @@ async function resolveSingleAuth(
         );
       }
 
+      runtime.budget?.consume(1);
       const res = await dispatchPinnedHttpRequest({
+        ...authDispatchExtras,
+        safetyLabel: `auth.${name}.url`,
         url: resolvedUrl,
         method: auth.method ?? 'POST',
         headers: resolvedHeaders,
@@ -348,7 +361,12 @@ async function resolveSingleAuth(
 export async function resolveAllAuthMaterial(
   policy: RacePolicyDocument,
   env: Record<string, string | undefined> = process.env,
-  options: { policyBaseDir?: string; secretSink?: Set<string> } = {},
+  options: {
+    policyBaseDir?: string;
+    secretSink?: Set<string>;
+    budget?: RequestBudget;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<Map<string, ResolvedAuthMaterial>> {
   const result = new Map<string, ResolvedAuthMaterial>();
   const tlsOptions = loadTlsRequestOptions(
@@ -363,6 +381,10 @@ export async function resolveAllAuthMaterial(
       env,
       tlsOptions,
       options.secretSink,
+      {
+        ...(options.budget ? { budget: options.budget } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
     );
     result.set(name, resolved);
   }

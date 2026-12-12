@@ -27,3 +27,13 @@ export class OutputFileError extends AuthzError {
     super(message, EXIT_CODES.OUTPUT_ERROR);
   }
 }
+
+/**
+ * A runtime failure that prevented the suite from running to completion (authentication request
+ * failed, setup step failed, auth endpoint unreachable). Distinct from usage errors (exit 3).
+ */
+export class ExecutionError extends AuthzError {
+  constructor(message: string) {
+    super(message, EXIT_CODES.EXECUTION_ERROR);
+  }
+}

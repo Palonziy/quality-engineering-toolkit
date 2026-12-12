@@ -34,7 +34,7 @@ describe('evaluateQualityGate', () => {
 
   it('passes when metrics are within or equal to configured thresholds', () => {
     const result = evaluateQualityGate(baseMetrics, {
-      maxFlakyRate: 11.11,
+      maxFlakyRate: 11.12,
       maxFlakyCount: 2,
       maxFailureRate: 6,
       maxFailedCount: 1,

@@ -17,6 +17,30 @@ import {
   verifyTargetAddressPreConnect,
 } from '../security/safety-guards.js';
 
+/**
+ * Raised by refreshIfExpired when a token could not be renewed and the previous one has expired.
+ * It is a run-time condition, not a usage error: callers record it against the affected
+ * write/probe/cleanup so the run still produces a report.
+ */
+export class AuthRefreshError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthRefreshError';
+  }
+}
+
+const OAUTH_MAX_REFRESH_LEEWAY_NS = 15_000_000_000n;
+const OAUTH_REFRESH_RETRY_BACKOFF_NS = 1_000_000_000n;
+
+/**
+ * Refresh this long before expiry: 15 s for ordinary tokens, but never more than a fifth of the
+ * token lifetime, so a 10 s token is renewed ~2 s early instead of on every single request.
+ */
+export function computeOAuthRefreshLeewayNs(lifetimeNs: bigint): bigint {
+  const fifth = lifetimeNs / 5n;
+  return fifth < OAUTH_MAX_REFRESH_LEEWAY_NS ? fifth : OAUTH_MAX_REFRESH_LEEWAY_NS;
+}
+
 export interface ResolvedAuthMaterial {
   headers: Record<string, string>;
   queryParams: Record<string, string>;
@@ -222,31 +246,44 @@ export async function resolveAllAuthMaterial(
         const initial = await fetchOAuthToken();
         headers['authorization'] = `Bearer ${initial.token}`;
 
+        const toLifetimeNs = (expiresInSec: number | null): bigint | null =>
+          expiresInSec !== null ? BigInt(Math.round(expiresInSec * 1_000_000_000)) : null;
+
+        let lifetimeNs = toLifetimeNs(initial.expiresInSec);
         let expiresAtNs: bigint | null =
-          initial.expiresInSec !== null
-            ? process.hrtime.bigint() + BigInt(Math.round(initial.expiresInSec * 1_000_000_000))
-            : null;
+          lifetimeNs !== null ? process.hrtime.bigint() + lifetimeNs : null;
+        let nextRefreshAttemptNs = 0n;
         let inflightRefresh: Promise<void> | null = null;
 
         const refreshIfExpired = async (): Promise<void> => {
-          if (expiresAtNs === null) return;
-          const leewayNs = 15_000_000_000n; // 15s preemptive refresh window
-          if (process.hrtime.bigint() + leewayNs < expiresAtNs) return;
+          if (expiresAtNs === null || lifetimeNs === null) return;
+          const now = process.hrtime.bigint();
+          if (now + computeOAuthRefreshLeewayNs(lifetimeNs) < expiresAtNs) return;
+          // After a failed early refresh keep using the still-valid token and retry later.
+          if (now < nextRefreshAttemptNs && now < expiresAtNs) return;
           if (!inflightRefresh) {
             inflightRefresh = fetchOAuthToken()
               .then((next) => {
                 headers['authorization'] = `Bearer ${next.token}`;
-                expiresAtNs =
-                  next.expiresInSec !== null
-                    ? process.hrtime.bigint() +
-                      BigInt(Math.round(next.expiresInSec * 1_000_000_000))
-                    : null;
+                lifetimeNs = toLifetimeNs(next.expiresInSec);
+                expiresAtNs = lifetimeNs !== null ? process.hrtime.bigint() + lifetimeNs : null;
               })
               .finally(() => {
                 inflightRefresh = null;
               });
           }
-          await inflightRefresh;
+          try {
+            await inflightRefresh;
+          } catch (err) {
+            const after = process.hrtime.bigint();
+            if (after < expiresAtNs) {
+              nextRefreshAttemptNs = after + OAUTH_REFRESH_RETRY_BACKOFF_NS;
+              return;
+            }
+            throw new AuthRefreshError(
+              `OAuth2 token refresh for auth "${authId}" failed and the previous token has expired: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         };
 
         map.set(authId, { headers, queryParams, secretValues, refreshIfExpired });

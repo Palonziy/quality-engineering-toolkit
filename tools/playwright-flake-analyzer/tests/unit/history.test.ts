@@ -81,16 +81,11 @@ describe('multi-run flake history ledger', () => {
     const t3 = applyAndPersistHistory(historyPath, r3, { historyLimit: 2 });
     expect(t3.totalRunsRecorded).toBe(2); // capped at 2 recent runs
 
-    expect(t3.topChronicFlakyTests).toHaveLength(2);
+    expect(t3.topChronicFlakyTests).toHaveLength(1);
     expect(t3.topChronicFlakyTests[0]?.fullTitle).toBe('always flaky login');
-    expect(t3.topChronicFlakyTests[0]?.flakyRuns).toBe(3);
-    expect(t3.topChronicFlakyTests[0]?.runs).toBe(3);
+    expect(t3.topChronicFlakyTests[0]?.flakyRuns).toBe(2);
+    expect(t3.topChronicFlakyTests[0]?.runs).toBe(2);
     expect(t3.topChronicFlakyTests[0]?.flakyRateAcrossRunsPercent).toBe(100);
-
-    expect(t3.topChronicFlakyTests[1]?.fullTitle).toBe('intermittent signup');
-    expect(t3.topChronicFlakyTests[1]?.flakyRuns).toBe(1);
-    expect(t3.topChronicFlakyTests[1]?.runs).toBe(3);
-    expect(t3.topChronicFlakyTests[1]?.flakyRateAcrossRunsPercent).toBe(33.33);
   });
 
   it('rejects corrupted history files instead of silently overwriting them', () => {

@@ -20,3 +20,11 @@ Examples of unacceptable behavior include:
 ## Enforcement
 
 Project maintainers may remove, edit, or reject comments, commits, issues, and other contributions that are not aligned with this Code of Conduct.
+
+## Reporting
+
+Report unacceptable behavior privately to the maintainers by opening a draft advisory at https://github.com/Palonziy/quality-engineering-toolkit/security/advisories/new (visible only to maintainers) or by contacting the repository owner through their GitHub profile. Reports are reviewed confidentially, and reporters are never required to engage with the person they are reporting.
+
+## Attribution
+
+This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1.

@@ -8,11 +8,11 @@ use crate::config::{CompiledPolicy, DetectorsConfig};
 use crate::error::GuardError;
 use crate::model::{Confidence, FindingCategory, RedactionSuggestion, Severity};
 
-use super::rules::{Family, Gate, PREFILTER_LITERALS, RULES, RuleSpec, Validator};
+use super::rules::{Family, GROUP_FIRST, Gate, PREFILTER_LITERALS, RULES, RuleSpec, Validator};
 use super::validators::{
     basic_auth_valid, card_iin_known, digits_only, email_reportable, iban_valid, inn_valid,
-    is_placeholder, is_public_test_card, jwt_header_valid, luhn_valid, pinfl_valid,
-    shannon_entropy, snils_valid, ssn_plausible,
+    is_placeholder, is_public_test_card, jwt_header_valid, looks_like_reference, luhn_valid,
+    pinfl_valid, shannon_entropy, snils_valid, ssn_plausible, us_phone_plausible,
 };
 
 #[derive(Debug, Clone)]
@@ -54,6 +54,7 @@ pub struct DetectionEngine {
     allowlist: Vec<CompiledValueAllowlist>,
     suppressed_rules: HashMap<String, String>,
     default_action: RedactionSuggestion,
+    replacement: String,
 }
 
 const CRITICAL_SECRET_FIELDS: &[&str] = &[
@@ -269,6 +270,7 @@ impl DetectionEngine {
             allowlist: policy.allowlisted_values.clone(),
             suppressed_rules: policy.suppressed_rules.clone(),
             default_action: policy.config.redaction.default_action.into(),
+            replacement: policy.config.redaction.replacement.clone(),
         })
     }
 
@@ -390,6 +392,28 @@ impl DetectionEngine {
                     base
                 }
             }
+            Validator::Assignment => {
+                (!looks_like_reference(value)).then_some((spec.severity, spec.confidence))
+            }
+            Validator::AuthHeader | Validator::CookieHeader => (!value.trim().is_empty()
+                && !looks_like_reference(value))
+            .then_some((spec.severity, spec.confidence)),
+            Validator::Pem => base,
+            Validator::UsPhone => {
+                if !us_phone_plausible(value) {
+                    return None;
+                }
+                if has_context(PHONE_CONTEXT, text, start, field) {
+                    Some((Severity::High, Confidence::HighContext))
+                } else {
+                    base
+                }
+            }
+            Validator::Ipv6 => self
+                .detectors
+                .pii
+                .detect_ip_addresses
+                .then_some((spec.severity, spec.confidence)),
         }
     }
 
@@ -482,7 +506,9 @@ impl DetectionEngine {
             {
                 continue;
             }
-            if spec.validator == Validator::Ipv4 && !self.detectors.pii.detect_ip_addresses {
+            if matches!(spec.validator, Validator::Ipv4 | Validator::Ipv6)
+                && !self.detectors.pii.detect_ip_addresses
+            {
                 continue;
             }
             let gate_ok = match spec.gate {
@@ -495,7 +521,12 @@ impl DetectionEngine {
                 continue;
             }
             for caps in rule.regex.captures_iter(text) {
-                let Some(m) = caps.get(spec.group).or_else(|| caps.get(0)) else {
+                let Some(m) = (if spec.group == GROUP_FIRST {
+                    (1..caps.len()).find_map(|i| caps.get(i))
+                } else {
+                    caps.get(spec.group)
+                })
+                .or_else(|| caps.get(0)) else {
                     continue;
                 };
                 if m.as_str().is_empty() {
@@ -572,7 +603,7 @@ impl DetectionEngine {
         let mut kept: Vec<SpanMatch> = Vec::with_capacity(candidates.len());
         for c in candidates {
             let value = text.get(c.start..c.end).unwrap_or_default();
-            if is_placeholder(value) {
+            if is_placeholder(value, &self.replacement) {
                 continue;
             }
             let family = family_of(&c.rule_id);

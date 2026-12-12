@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { CliUsageError, InputFileError } from '../domain/errors.js';
+import { decodeJsonBuffer } from '../input/file-reader.js';
 
 export const DEFAULT_CONFIG_FILENAMES = ['.pwflakerc.json', 'pw-flake.config.json'] as const;
 
@@ -19,6 +20,9 @@ const ConfigSchema = z
     maxFailedCount: z.number().int().min(0).max(1_000_000).optional(),
     failOnInterrupted: z.boolean().optional(),
     failOnInconclusive: z.boolean().optional(),
+    allowEmpty: z.boolean().optional(),
+    allowGlobalErrors: z.boolean().optional(),
+    pathPrefix: z.string().max(1024).optional(),
     slowLimit: z.number().int().min(0).max(1000).optional(),
     slowThreshold: z.number().min(0).max(86_400_000).optional(),
     maxDisplay: z.number().int().min(0).max(1_000_000).optional(),
@@ -36,6 +40,27 @@ export type PwFlakeFileConfig = z.infer<typeof ConfigSchema>;
 export interface LoadedConfigResult {
   configPath: string | null;
   config: PwFlakeFileConfig;
+}
+
+/**
+ * Resolves a path written in a config file. Relative paths are relative to the directory of
+ * the config file. For compatibility with releases that resolved them against the working
+ * directory, a path that only exists relative to the working directory is still accepted.
+ */
+export function resolveConfigRelativePath(
+  value: string,
+  configPath: string | null,
+  cwd: string = process.cwd(),
+): string {
+  if (configPath === null || path.isAbsolute(value) || value.trim() === '-') {
+    return value;
+  }
+  const besideConfig = path.resolve(path.dirname(configPath), value);
+  if (fs.existsSync(besideConfig)) {
+    return besideConfig;
+  }
+  const besideCwd = path.resolve(cwd, value);
+  return fs.existsSync(besideCwd) ? besideCwd : besideConfig;
 }
 
 export function loadCliConfig(
@@ -81,8 +106,11 @@ export function loadCliConfig(
 
   let rawText: string;
   try {
-    rawText = fs.readFileSync(targetPath, 'utf8');
+    rawText = decodeJsonBuffer(fs.readFileSync(targetPath), `config file "${targetPath}"`);
   } catch (err) {
+    if (err instanceof InputFileError) {
+      throw err;
+    }
     throw new InputFileError(
       `Failed to read config file "${targetPath}": ${(err as Error).message}`,
     );

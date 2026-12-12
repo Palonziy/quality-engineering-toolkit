@@ -23,28 +23,70 @@ function assertNonNegativeInt(value: number, name: string): void {
   }
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+export interface QualityGateContext {
+  /** Number of top-level (non-test) errors in the analysed report. */
+  globalErrorCount?: number;
+}
+
+/** Unrounded percentage; display rounding must never decide a gate. */
+function exactRate(count: number, total: number): number {
+  return total > 0 ? (count / total) * 100 : 0;
+}
+
+/**
+ * True when `count / total` exceeds `thresholdPercent`. Compared as `count * 100` against
+ * `threshold * total` (with a relative epsilon for binary floating point noise) so neither
+ * rounding to two decimals nor representation error can flip the result.
+ */
+function exceedsRate(count: number, total: number, thresholdPercent: number): boolean {
+  if (total <= 0) {
+    return false;
+  }
+  const allowed = thresholdPercent * total;
+  return count * 100 - allowed > 1e-9 * Math.max(1, Math.abs(allowed));
+}
+
+/**
+ * Formats a rate with two decimals, adding digits only when two decimals would print a value
+ * that looks within the threshold although the exact rate exceeds it (e.g. 0.004999%).
+ */
+function formatRate(rate: number, thresholdPercent: number, exceeded: boolean): string {
+  let decimals = 2;
+  while (exceeded && decimals < 8 && Number(rate.toFixed(decimals)) <= thresholdPercent) {
+    decimals += 1;
+  }
+  return rate.toFixed(decimals);
+}
+
+function reportedRate(rate: number): number {
+  return Number(rate.toFixed(6));
 }
 
 export function evaluateQualityGate(
   metrics: ReliabilityMetrics,
   config: QualityGateConfig = {},
   baseline?: BaselineComparison,
+  context: QualityGateContext = {},
 ): QualityGateResult {
   const checks: QualityGateCheck[] = [];
 
   if (config.maxFlakyRate !== undefined) {
     assertFiniteRange(config.maxFlakyRate, 'maxFlakyRate', 0, 100);
-    const passed = metrics.flakyRatePercent <= config.maxFlakyRate;
+    const rate = exactRate(metrics.flakyTests, metrics.executedLogicalTests);
+    const passed = !exceedsRate(
+      metrics.flakyTests,
+      metrics.executedLogicalTests,
+      config.maxFlakyRate,
+    );
+    const shown = formatRate(rate, config.maxFlakyRate, !passed);
     checks.push({
       rule: 'maxFlakyRate',
       passed,
-      actual: metrics.flakyRatePercent,
+      actual: reportedRate(rate),
       threshold: config.maxFlakyRate,
       message: passed
-        ? `Flaky rate ${metrics.flakyRatePercent.toFixed(2)}% is within limit <= ${String(config.maxFlakyRate)}%.`
-        : `Flaky rate ${metrics.flakyRatePercent.toFixed(2)}% exceeds maximum allowed ${String(config.maxFlakyRate)}%.`,
+        ? `Flaky rate ${shown}% is within limit <= ${String(config.maxFlakyRate)}%.`
+        : `Flaky rate ${shown}% exceeds maximum allowed ${String(config.maxFlakyRate)}%.`,
     });
   }
 
@@ -88,33 +130,41 @@ export function evaluateQualityGate(
         'Quality gate "maxNewFlakyRate" requires --baseline or --quarantine to identify new flaky tests.',
       );
     }
-    const newFlakyRate =
-      metrics.executedLogicalTests > 0
-        ? round2((baseline.newFlakyCount / metrics.executedLogicalTests) * 100)
-        : 0;
-    const passed = newFlakyRate <= config.maxNewFlakyRate;
+    const rate = exactRate(baseline.newFlakyCount, metrics.executedLogicalTests);
+    const passed = !exceedsRate(
+      baseline.newFlakyCount,
+      metrics.executedLogicalTests,
+      config.maxNewFlakyRate,
+    );
+    const shown = formatRate(rate, config.maxNewFlakyRate, !passed);
     checks.push({
       rule: 'maxNewFlakyRate',
       passed,
-      actual: newFlakyRate,
+      actual: reportedRate(rate),
       threshold: config.maxNewFlakyRate,
       message: passed
-        ? `New flaky rate ${newFlakyRate.toFixed(2)}% is within limit <= ${String(config.maxNewFlakyRate)}%.`
-        : `New flaky rate ${newFlakyRate.toFixed(2)}% exceeds maximum allowed ${String(config.maxNewFlakyRate)}%.`,
+        ? `New flaky rate ${shown}% is within limit <= ${String(config.maxNewFlakyRate)}%.`
+        : `New flaky rate ${shown}% exceeds maximum allowed ${String(config.maxNewFlakyRate)}%.`,
     });
   }
 
   if (config.maxFailureRate !== undefined) {
     assertFiniteRange(config.maxFailureRate, 'maxFailureRate', 0, 100);
-    const passed = metrics.failureRatePercent <= config.maxFailureRate;
+    const rate = exactRate(metrics.failedTests, metrics.executedLogicalTests);
+    const passed = !exceedsRate(
+      metrics.failedTests,
+      metrics.executedLogicalTests,
+      config.maxFailureRate,
+    );
+    const shown = formatRate(rate, config.maxFailureRate, !passed);
     checks.push({
       rule: 'maxFailureRate',
       passed,
-      actual: metrics.failureRatePercent,
+      actual: reportedRate(rate),
       threshold: config.maxFailureRate,
       message: passed
-        ? `Failure rate ${metrics.failureRatePercent.toFixed(2)}% is within limit <= ${String(config.maxFailureRate)}%.`
-        : `Failure rate ${metrics.failureRatePercent.toFixed(2)}% exceeds maximum allowed ${String(config.maxFailureRate)}%.`,
+        ? `Failure rate ${shown}% is within limit <= ${String(config.maxFailureRate)}%.`
+        : `Failure rate ${shown}% exceeds maximum allowed ${String(config.maxFailureRate)}%.`,
     });
   }
 
@@ -156,6 +206,31 @@ export function evaluateQualityGate(
         ? 'No inconclusive tests detected.'
         : `Detected ${String(metrics.inconclusiveTests)} inconclusive test(s).`,
     });
+  }
+
+  // Fail closed: once any gate is configured, a run that executed nothing or that reports
+  // global (non-test) errors cannot be certified as within thresholds. These checks are only
+  // listed when they fail, and each has an explicit opt-out.
+  if (checks.length > 0) {
+    if (!config.allowEmpty && metrics.executedLogicalTests === 0) {
+      checks.push({
+        rule: 'requireExecutedTests',
+        passed: false,
+        actual: 0,
+        threshold: 1,
+        message: `No tests were executed (${String(metrics.totalLogicalTests)} logical test(s) in scope), so the configured thresholds cannot be verified. Check the report and any --project/--tag filters, or pass --allow-empty to accept an empty run.`,
+      });
+    }
+    const globalErrorCount = context.globalErrorCount ?? 0;
+    if (!config.allowGlobalErrors && globalErrorCount > 0) {
+      checks.push({
+        rule: 'noGlobalErrors',
+        passed: false,
+        actual: globalErrorCount,
+        threshold: 0,
+        message: `Report contains ${String(globalErrorCount)} top-level global error(s) outside individual tests (for example a failed global setup or a worker crash). Pass --allow-global-errors to ignore them.`,
+      });
+    }
   }
 
   const configured = checks.length > 0;

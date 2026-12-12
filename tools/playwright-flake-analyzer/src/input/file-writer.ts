@@ -3,9 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OutputFileError } from '../domain/errors.js';
 
+export interface ProtectedPath {
+  /** Path of a file that must never be replaced by generated output. */
+  path: string;
+  /** Human-readable role used in the refusal message, e.g. "baseline file". */
+  label: string;
+}
+
 export interface WriteOutputOptions {
   inputResolvedPath?: string | null;
   overwrite?: boolean;
+  /** Additional files (baseline, history ledger, config) that output must not overwrite. */
+  protectedPaths?: ProtectedPath[];
 }
 
 const IS_CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
@@ -26,7 +35,7 @@ function canonicalizePath(targetPath: string): string {
   }
 }
 
-function sameUnderlyingFile(pathA: string, pathB: string): boolean {
+export function sameUnderlyingFile(pathA: string, pathB: string): boolean {
   if (canonicalizePath(pathA) === canonicalizePath(pathB)) {
     return true;
   }
@@ -56,6 +65,14 @@ export function validateOutputPath(
     throw new OutputFileError(
       `Refusing to write output to "${rawOutputPath}" because it refers to the same file as the input report.`,
     );
+  }
+
+  for (const guarded of options.protectedPaths ?? []) {
+    if (guarded.path && sameUnderlyingFile(guarded.path, resolvedOutput)) {
+      throw new OutputFileError(
+        `Refusing to write output to "${rawOutputPath}" because it refers to the same file as the ${guarded.label}.`,
+      );
+    }
   }
 
   let lstats: fs.Stats | null = null;

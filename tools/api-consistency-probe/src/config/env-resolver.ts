@@ -8,17 +8,34 @@ export interface EnvResolutionContext {
   resolvedValues?: string[];
 }
 
+/** Own-property lookup so names like "constructor" never resolve through a prototype chain. */
+export function readEnvVar(
+  env: Record<string, string | undefined>,
+  varName: string,
+): string | undefined {
+  if (!Object.hasOwn(env, varName)) return undefined;
+  const val = env[varName];
+  return typeof val === 'string' ? val : undefined;
+}
+
+/**
+ * Resolves `${VAR}` placeholders from the environment at load time.
+ *
+ * Names in `deferredVars` (built-in sample variables and variables a setup/write/probe "extract"
+ * will produce at run time) are left untouched and ALWAYS win over the process environment: an
+ * unrelated ambient variable such as USERNAME or OS must never replace an extracted value.
+ */
 export function resolveEnvPlaceholders(
   rawValue: string,
   ctx: EnvResolutionContext,
   deferredVars?: ReadonlySet<string>,
 ): string {
   return rawValue.replace(ENV_PLACEHOLDER_REGEX, (full, varName: string) => {
-    const val = ctx.env[varName];
+    if (deferredVars?.has(varName)) {
+      return full;
+    }
+    const val = readEnvVar(ctx.env, varName);
     if (val === undefined || val.trim() === '') {
-      if (deferredVars?.has(varName)) {
-        return full;
-      }
       ctx.missingVars.add(varName);
       return '';
     }
@@ -39,7 +56,7 @@ export function requireEnvVarValue(
       `Invalid environment variable identifier "${envVarName}". Provide an env var name (e.g., API_TOKEN), not a literal token.`,
     );
   }
-  const value = env[trimmed];
+  const value = readEnvVar(env, trimmed);
   if (value === undefined || value.trim().length === 0) {
     throw new CliUsageError(`Required environment variable "${trimmed}" is missing or empty.`);
   }

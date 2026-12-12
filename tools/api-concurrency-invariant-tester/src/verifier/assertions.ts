@@ -11,6 +11,79 @@ export interface AssertionContext {
   runtimeTypedVars?: Record<string, unknown>;
 }
 
+const BARE_BRACKET_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+/**
+ * Validates a path against the small JSONPath subset this tool implements: `$`, `.name`,
+ * `['name']`, `[index]` and `*` / `[*]`. Recursive descent, filters, slices, unions and
+ * negative indexes are NOT supported; they used to be accepted and silently evaluated as
+ * something else. Returns null when the path is supported, otherwise the reason.
+ */
+export function describeUnsupportedJsonPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return 'path is empty';
+  }
+  if (trimmed.includes('..')) {
+    return 'recursive descent ("..") is not supported';
+  }
+  const body = trimmed.startsWith('$') ? trimmed.slice(1) : trimmed;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === ']') {
+      return 'unbalanced "]"';
+    }
+    if (ch !== '[') {
+      i += 1;
+      continue;
+    }
+    const closeIdx = body.indexOf(']', i + 1);
+    if (closeIdx === -1) {
+      return 'unclosed "["';
+    }
+    const inside = body.slice(i + 1, closeIdx).trim();
+    const quoted =
+      inside.length >= 2 &&
+      ((inside.startsWith("'") && inside.endsWith("'")) ||
+        (inside.startsWith('"') && inside.endsWith('"')));
+    if (inside.length === 0) {
+      return 'empty "[]" selector';
+    }
+    if (!quoted) {
+      if (inside.startsWith('?')) {
+        return 'filter expressions ("[?(...)]") are not supported';
+      }
+      if (inside.includes(':')) {
+        return 'array slices ("[a:b]") are not supported';
+      }
+      if (inside.includes(',')) {
+        return 'unions ("[a,b]") are not supported';
+      }
+      if (/^-\d+$/.test(inside)) {
+        return 'negative array indexes are not supported';
+      }
+      if (inside !== '*' && !/^\d+$/.test(inside) && !BARE_BRACKET_NAME.test(inside)) {
+        return `unsupported selector "[${inside}]"`;
+      }
+    }
+    i = closeIdx + 1;
+  }
+  return null;
+}
+
+/** Validates an `extract` selector: `$status`, `$header.<name>` or a supported JSON path. */
+export function describeUnsupportedSelector(rawSelector: string): string | null {
+  const trimmed = rawSelector.trim();
+  if (trimmed === '$status') {
+    return null;
+  }
+  if (trimmed.toLowerCase().startsWith('$header.')) {
+    return trimmed.length > '$header.'.length ? null : 'header name is empty';
+  }
+  return describeUnsupportedJsonPath(trimmed);
+}
+
 function tokenizeJsonPath(rawPath: string): string[] {
   const cleaned = rawPath.trim().replace(/^\$\.?/, '');
   if (!cleaned) {

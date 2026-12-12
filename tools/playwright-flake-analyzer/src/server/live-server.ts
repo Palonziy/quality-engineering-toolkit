@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import {
   loadHistoryFile,
   updateHistoryWithReport,
 } from '../analyzer/history.js';
-import { InputFileError } from '../domain/errors.js';
+import { CliUsageError, InputFileError } from '../domain/errors.js';
 import type { AnalysisOptions, AnalysisReport } from '../domain/types.js';
 import {
   DEFAULT_MAX_INPUT_BYTES,
@@ -15,6 +16,7 @@ import {
   validatePathString,
 } from '../input/file-reader.js';
 import { renderHtmlReport, serializeReportForHtmlScript } from '../reporters/html-reporter.js';
+import { renderJsonReport } from '../reporters/json-reporter.js';
 
 export interface LiveServerOptions {
   port?: number;
@@ -36,6 +38,31 @@ export interface LiveServerHandle {
 const DEFAULT_PORT = 4173;
 const RELOAD_DEBOUNCE_MS = 120;
 const KEEPALIVE_INTERVAL_MS = 25_000;
+
+/**
+ * Host names a browser may use to reach the loopback listener. Any other `Host` header means
+ * the request was addressed to a different name that merely resolves to 127.0.0.1 (DNS
+ * rebinding), so the report must not be served to it.
+ */
+const LOOPBACK_HOST_NAMES = ['127.0.0.1', 'localhost', '[::1]'];
+
+function isAllowedAuthority(authority: string | undefined, port: number): boolean {
+  if (authority === undefined) {
+    return false;
+  }
+  const normalized = authority.trim().toLowerCase();
+  return LOOPBACK_HOST_NAMES.some(
+    (name) => normalized === `${name}:${String(port)}` || (port === 80 && normalized === name),
+  );
+}
+
+function isAllowedOrigin(origin: string | undefined, port: number): boolean {
+  if (origin === undefined) {
+    return true; // Same-origin navigations and non-browser clients send no Origin header.
+  }
+  const match = /^http:\/\/(.+)$/i.exec(origin.trim());
+  return match !== null && isAllowedAuthority(match[1], port);
+}
 
 export function startLiveReportServer(
   rawReportPath: string,
@@ -103,9 +130,23 @@ export function startLiveReportServer(
     }
   }
 
+  let boundPort = 0;
+
   const server = http.createServer((req, res) => {
     const reqUrl = req.url ?? '/';
     const pathname = reqUrl.split('?')[0] ?? '/';
+
+    if (
+      !isAllowedAuthority(req.headers.host, boundPort) ||
+      !isAllowedOrigin(req.headers.origin, boundPort)
+    ) {
+      res.writeHead(403, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end('Forbidden: this dashboard only answers requests addressed to its loopback URL.');
+      return;
+    }
 
     if (req.method !== 'GET') {
       res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -114,13 +155,14 @@ export function startLiveReportServer(
     }
 
     if (pathname === '/') {
-      const html = renderHtmlReport(currentReport, { liveMode: true });
+      const nonce = crypto.randomBytes(18).toString('base64');
+      const html = renderHtmlReport(currentReport, { liveMode: true, nonce });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy':
-          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:;",
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       });
       res.end(html);
       return;
@@ -132,7 +174,7 @@ export function startLiveReportServer(
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       });
-      res.end(`${JSON.stringify(currentReport, null, 2)}\n`);
+      res.end(renderJsonReport(currentReport));
       return;
     }
 
@@ -186,6 +228,15 @@ export function startLiveReportServer(
         reloadNow();
       }, RELOAD_DEBOUNCE_MS);
     });
+    // Without a listener a watcher failure (for example the watched directory being removed)
+    // is an unhandled 'error' event that would terminate the process.
+    watcher.on('error', (err) => {
+      options.onLog?.(
+        `File watching stopped (${err.message}). Restart "pw-flake serve" to resume live updates.`,
+      );
+      watcher?.close();
+      watcher = null;
+    });
   } catch {
     // If fs.watch is unsupported in a restricted container, manual reload / HTTP requests still work.
   }
@@ -193,15 +244,31 @@ export function startLiveReportServer(
   const requestedPort = options.port ?? DEFAULT_PORT;
 
   return new Promise<LiveServerHandle>((resolve, reject) => {
-    server.once('error', (err) => {
+    server.once('error', (err: NodeJS.ErrnoException) => {
       clearInterval(keepaliveTimer);
       watcher?.close();
+      if (err.code === 'EADDRINUSE') {
+        reject(
+          new CliUsageError(
+            `Port ${String(requestedPort)} on 127.0.0.1 is already in use. Choose another port with --port, or use --port 0 for a free port.`,
+          ),
+        );
+        return;
+      }
+      if (err.code === 'EACCES') {
+        reject(
+          new CliUsageError(
+            `Not permitted to listen on port ${String(requestedPort)}. Choose a port above 1023 with --port.`,
+          ),
+        );
+        return;
+      }
       reject(err);
     });
 
     server.listen(requestedPort, '127.0.0.1', () => {
       const address = server.address();
-      const boundPort = address && typeof address === 'object' ? address.port : requestedPort;
+      boundPort = address && typeof address === 'object' ? address.port : requestedPort;
       const url = `http://127.0.0.1:${String(boundPort)}`;
 
       resolve({

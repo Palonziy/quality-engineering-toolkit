@@ -6,6 +6,18 @@ import type {
 } from '../domain/types.js';
 import { formatSafeSummary } from '../security/redaction.js';
 import { evaluateAssertionRules, extractJsonPathValues } from './assertions.js';
+import {
+  absDecimal,
+  addDecimal,
+  compareDecimal,
+  floatToleranceFor,
+  formatDecimal,
+  halveDecimal,
+  multiplyDecimalByInteger,
+  parseDecimal,
+  subtractDecimal,
+  type DecimalValue,
+} from './decimal.js';
 
 export interface InvariantEvaluationContext {
   operations: OperationRecord[];
@@ -23,11 +35,18 @@ export interface InvariantEvaluationContext {
   secretValues?: ReadonlyArray<string>;
 }
 
-function resolveNumericFromSource(
+type NumericResolution = { ok: true; values: DecimalValue[] } | { ok: false; reason: string };
+
+/**
+ * Resolves EVERY value matched by the path (a wildcard path matches many) as an exact
+ * decimal. A single non-numeric match makes the whole lookup unusable, because a rule that
+ * silently ignored some matches could pass while one of them violates it.
+ */
+function resolveDecimalsFromSource(
   source: 'finalState' | 'initialState' | undefined,
   path: string,
   ctx: InvariantEvaluationContext,
-): { ok: true; value: number } | { ok: false; reason: string } {
+): NumericResolution {
   const effectiveSource = source ?? 'finalState';
   const hasJson =
     effectiveSource === 'initialState' ? ctx.initialStateHasJson : ctx.finalStateHasJson;
@@ -38,14 +57,76 @@ function resolveNumericFromSource(
   }
 
   const extracted = extractJsonPathValues(jsonRoot, path);
-  const raw = extracted.values[0];
-  if (!extracted.found || typeof raw !== 'number' || !Number.isFinite(raw)) {
+  if (!extracted.found || extracted.values.length === 0) {
     return {
       ok: false,
-      reason: `Expected finite numeric value at ${effectiveSource} path "${path}"`,
+      reason: `Expected finite numeric value at ${effectiveSource} path "${path}" (path not found)`,
     };
   }
-  return { ok: true, value: raw };
+  const values: DecimalValue[] = [];
+  for (const [idx, raw] of extracted.values.entries()) {
+    const parsed = parseDecimal(raw);
+    if (!parsed.ok) {
+      const which = extracted.values.length > 1 ? ` (match #${String(idx + 1)})` : '';
+      return {
+        ok: false,
+        reason: `Expected finite numeric value at ${effectiveSource} path "${path}"${which}: ${parsed.reason}`,
+      };
+    }
+    values.push(parsed.value);
+  }
+  return { ok: true, values };
+}
+
+function describeValues(values: DecimalValue[]): string {
+  const shown = values.slice(0, 5).map(formatDecimal).join(', ');
+  return values.length > 5 ? `${shown}, ... (${String(values.length)} values)` : shown;
+}
+
+function evaluateNumericBound(
+  rule: { name: string; type: InvariantCheckResult['type']; path: string },
+  source: 'finalState' | 'initialState' | undefined,
+  rawBound: number | string,
+  relation: '>=' | '<=' | '==',
+  ctx: InvariantEvaluationContext,
+): InvariantCheckResult {
+  const expectedLabel = relation === '==' ? String(rawBound) : `${relation} ${String(rawBound)}`;
+  const bound = parseDecimal(rawBound);
+  const resolved = resolveDecimalsFromSource(source, rule.path, ctx);
+  if (!bound.ok || !resolved.ok) {
+    return {
+      name: rule.name,
+      type: rule.type,
+      passed: false,
+      inconclusive: true,
+      expected: expectedLabel,
+      actual: 'unavailable',
+      message: !bound.ok
+        ? `Rule bound is not a usable number: ${bound.reason}`
+        : !resolved.ok
+          ? resolved.reason
+          : 'unavailable',
+    };
+  }
+  const satisfies = (value: DecimalValue): boolean => {
+    const cmp = compareDecimal(value, bound.value);
+    return relation === '>=' ? cmp >= 0 : relation === '<=' ? cmp <= 0 : cmp === 0;
+  };
+  const offender = resolved.values.find((v) => !satisfies(v));
+  const passed = offender === undefined;
+  const count = resolved.values.length;
+  const all = describeValues(resolved.values);
+  const scope = count > 1 ? `all ${String(count)} values at ${rule.path}` : rule.path;
+  return {
+    name: rule.name,
+    type: rule.type,
+    passed,
+    expected: expectedLabel,
+    actual: all,
+    message: passed
+      ? `${scope} (${all}) ${relation} ${String(rawBound)}`
+      : `${rule.path} (${formatDecimal(offender)}) violates ${relation} ${String(rawBound)}${count > 1 ? ` (one of ${String(count)} matched values)` : ''}`,
+  };
 }
 
 function getEffectiveAcceptedCount(operations: OperationRecord[]): number {
@@ -70,6 +151,7 @@ function evaluateSingleInvariant(
         passed,
         expected: `<= ${String(rule.maximum)}`,
         actual: String(acceptedCount),
+        ...(passed && acceptedCount === 0 ? { vacuous: true } : {}),
         message: passed
           ? `Accepted operations (${String(acceptedCount)}) within maximum (${String(rule.maximum)})`
           : `Accepted operations (${String(acceptedCount)}) exceeded maximum (${String(rule.maximum)})`,
@@ -104,113 +186,69 @@ function evaluateSingleInvariant(
       };
     }
 
-    case 'numeric-minimum': {
-      const num = resolveNumericFromSource(rule.source, rule.path, ctx);
-      if (!num.ok) {
-        return {
-          name: rule.name,
-          type: rule.type,
-          passed: false,
-          inconclusive: true,
-          expected: `>= ${String(rule.minimum)}`,
-          actual: 'unavailable',
-          message: num.reason,
-        };
-      }
-      const passed = num.value >= rule.minimum;
-      return {
-        name: rule.name,
-        type: rule.type,
-        passed,
-        expected: `>= ${String(rule.minimum)}`,
-        actual: String(num.value),
-        message: passed
-          ? `${rule.path} (${String(num.value)}) >= ${String(rule.minimum)}`
-          : `${rule.path} (${String(num.value)}) < minimum ${String(rule.minimum)}`,
-      };
-    }
+    case 'numeric-minimum':
+      return evaluateNumericBound(rule, rule.source, rule.minimum, '>=', ctx);
 
-    case 'numeric-maximum': {
-      const num = resolveNumericFromSource(rule.source, rule.path, ctx);
-      if (!num.ok) {
-        return {
-          name: rule.name,
-          type: rule.type,
-          passed: false,
-          inconclusive: true,
-          expected: `<= ${String(rule.maximum)}`,
-          actual: 'unavailable',
-          message: num.reason,
-        };
-      }
-      const passed = num.value <= rule.maximum;
-      return {
-        name: rule.name,
-        type: rule.type,
-        passed,
-        expected: `<= ${String(rule.maximum)}`,
-        actual: String(num.value),
-        message: passed
-          ? `${rule.path} (${String(num.value)}) <= ${String(rule.maximum)}`
-          : `${rule.path} (${String(num.value)}) > maximum ${String(rule.maximum)}`,
-      };
-    }
+    case 'numeric-maximum':
+      return evaluateNumericBound(rule, rule.source, rule.maximum, '<=', ctx);
 
-    case 'numeric-equals': {
-      const num = resolveNumericFromSource(rule.source, rule.path, ctx);
-      if (!num.ok) {
-        return {
-          name: rule.name,
-          type: rule.type,
-          passed: false,
-          inconclusive: true,
-          expected: String(rule.expected),
-          actual: 'unavailable',
-          message: num.reason,
-        };
-      }
-      const passed = num.value === rule.expected;
-      return {
-        name: rule.name,
-        type: rule.type,
-        passed,
-        expected: String(rule.expected),
-        actual: String(num.value),
-        message: passed
-          ? `${rule.path} equals ${String(rule.expected)}`
-          : `${rule.path} (${String(num.value)}) != ${String(rule.expected)}`,
-      };
-    }
+    case 'numeric-equals':
+      return evaluateNumericBound(rule, rule.source, rule.expected, '==', ctx);
 
     case 'balance-conservation': {
-      const initialNum = resolveNumericFromSource('initialState', rule.path, ctx);
-      const finalNum = resolveNumericFromSource('finalState', rule.path, ctx);
-      if (!initialNum.ok || !finalNum.ok) {
-        return {
-          name: rule.name,
-          type: rule.type,
-          passed: false,
-          inconclusive: true,
-          expected: 'initial + delta * accepted == final',
-          actual: 'unavailable',
-          message: !initialNum.ok
-            ? initialNum.reason
-            : !finalNum.ok
-              ? finalNum.reason
-              : 'unavailable',
-        };
+      const initialNum = resolveDecimalsFromSource('initialState', rule.path, ctx);
+      const finalNum = resolveDecimalsFromSource('finalState', rule.path, ctx);
+      const delta = parseDecimal(rule.deltaPerAcceptedOperation);
+      const inconclusive = (message: string): InvariantCheckResult => ({
+        name: rule.name,
+        type: rule.type,
+        passed: false,
+        inconclusive: true,
+        expected: 'initial + delta * accepted == final',
+        actual: 'unavailable',
+        message,
+      });
+      if (!initialNum.ok) return inconclusive(initialNum.reason);
+      if (!finalNum.ok) return inconclusive(finalNum.reason);
+      if (!delta.ok) return inconclusive(`deltaPerAcceptedOperation is unusable: ${delta.reason}`);
+      const initialValue = initialNum.values[0];
+      const finalValue = finalNum.values[0];
+      if (
+        initialNum.values.length !== 1 ||
+        finalNum.values.length !== 1 ||
+        !initialValue ||
+        !finalValue
+      ) {
+        return inconclusive(
+          `balance-conservation needs exactly one value at "${rule.path}" but matched ${String(initialNum.values.length)} (initialState) and ${String(finalNum.values.length)} (finalState); use a path without wildcards`,
+        );
       }
-      const expectedFinal = initialNum.value + rule.deltaPerAcceptedOperation * acceptedCount;
-      const passed = Math.abs(finalNum.value - expectedFinal) < 1e-9;
+
+      const expectedFinal = addDecimal(
+        initialValue,
+        multiplyDecimalByInteger(delta.value, acceptedCount),
+      );
+      const difference = absDecimal(subtractDecimal(finalValue, expectedFinal));
+      // Numbers a server computed in floating point may be off by a few units in the last
+      // place; the allowance scales with the operands. Numeric strings are compared exactly.
+      const tolerance = floatToleranceFor([initialValue, finalValue, expectedFinal], acceptedCount);
+      const halfDelta = halveDecimal(absDecimal(delta.value));
+      if (delta.value.int !== 0n && compareDecimal(tolerance, halfDelta) >= 0) {
+        return inconclusive(
+          `Values at "${rule.path}" are too large for double precision to resolve one operation of ${formatDecimal(delta.value)}; have the API return the amount as a string or in integer minor units`,
+        );
+      }
+      const passed = compareDecimal(difference, tolerance) <= 0;
       return {
         name: rule.name,
         type: rule.type,
         passed,
-        expected: String(expectedFinal),
-        actual: String(finalNum.value),
+        expected: formatDecimal(expectedFinal),
+        actual: formatDecimal(finalValue),
+        ...(passed && acceptedCount === 0 ? { vacuous: true } : {}),
         message: passed
-          ? `Balance conserved: ${String(initialNum.value)} + (${String(rule.deltaPerAcceptedOperation)} * ${String(acceptedCount)}) = ${String(finalNum.value)}`
-          : `Balance mismatch: expected ${String(expectedFinal)}, got ${String(finalNum.value)} (accepted=${String(acceptedCount)})`,
+          ? `Balance conserved: ${formatDecimal(initialValue)} + (${formatDecimal(delta.value)} * ${String(acceptedCount)}) = ${formatDecimal(finalValue)}`
+          : `Balance mismatch: expected ${formatDecimal(expectedFinal)}, got ${formatDecimal(finalValue)} (accepted=${String(acceptedCount)})`,
       };
     }
 
@@ -222,9 +260,11 @@ function evaluateSingleInvariant(
       if (rule.source === 'acceptedResponses') {
         const key = rule.extractKey ?? 'id';
         const acceptedOps = ctx.operations.filter((op) => op.classification === 'ACCEPTED');
+        let missingKeyCount = 0;
         for (const op of acceptedOps) {
-          const raw = op.extracted[key];
+          const raw = Object.hasOwn(op.extracted, key) ? op.extracted[key] : undefined;
           if (raw === undefined) {
+            missingKeyCount += 1;
             continue;
           }
           observedCount += 1;
@@ -235,15 +275,27 @@ function evaluateSingleInvariant(
             seen.add(serialized);
           }
         }
-        if (acceptedOps.length > 0 && observedCount === 0) {
+        if (duplicates.length === 0 && missingKeyCount > 0) {
+          // An accepted response without the key is an unverified value, not a unique one.
           return {
             name: rule.name,
             type: rule.type,
             passed: false,
             inconclusive: true,
-            expected: `extracted "${key}" on accepted responses`,
-            actual: '0 extracted values',
-            message: `Cannot verify uniqueness: "${key}" was not extracted on any accepted response`,
+            expected: `extracted "${key}" on every accepted response`,
+            actual: `${String(missingKeyCount)} of ${String(acceptedOps.length)} accepted responses lacked "${key}"`,
+            message: `Cannot verify uniqueness: "${key}" was not extracted on ${String(missingKeyCount)} of ${String(acceptedOps.length)} accepted response(s)`,
+          };
+        }
+        if (acceptedOps.length === 0) {
+          return {
+            name: rule.name,
+            type: rule.type,
+            passed: true,
+            vacuous: true,
+            expected: '0 duplicates',
+            actual: '0 duplicates across 0 values',
+            message: 'No accepted responses to compare; uniqueness was not exercised',
           };
         }
       } else {
@@ -328,7 +380,10 @@ function evaluateSingleInvariant(
             message: `Path "${rule.path}" missing in finalState for no-duplicate-logical-effect`,
           };
         }
-        if (typeof val === 'number' && Number.isFinite(val)) {
+        if (extracted.values.length > 1) {
+          // A wildcard path selects the effects themselves: each match is one effect.
+          observedEffects = extracted.values.length;
+        } else if (typeof val === 'number' && Number.isFinite(val)) {
           observedEffects = val;
         } else if (Array.isArray(val)) {
           observedEffects = val.length;
@@ -345,9 +400,15 @@ function evaluateSingleInvariant(
         }
       }
 
+      // Without a state path or a reconcile effect count the only evidence is the number of
+      // accepted responses, which makes this rule equivalent to max-successful-operations.
+      const derivedFromResponses = observedEffects === null;
       if (observedEffects === null) {
         observedEffects = acceptedCount;
       }
+      const origin = derivedFromResponses
+        ? ' (counted from accepted responses; configure "path" or reconcile.effectCountPath to count server-side effects)'
+        : '';
 
       const passed = observedEffects <= maxEffects;
       return {
@@ -356,9 +417,10 @@ function evaluateSingleInvariant(
         passed,
         expected: `<= ${String(maxEffects)}`,
         actual: String(observedEffects),
+        ...(passed && derivedFromResponses && acceptedCount === 0 ? { vacuous: true } : {}),
         message: passed
-          ? `Logical effect count (${String(observedEffects)}) <= ${String(maxEffects)}`
-          : `Duplicate logical effects detected: observed ${String(observedEffects)} > ${String(maxEffects)}`,
+          ? `Logical effect count (${String(observedEffects)}) <= ${String(maxEffects)}${origin}`
+          : `Duplicate logical effects detected: observed ${String(observedEffects)} > ${String(maxEffects)}${origin}`,
       };
     }
 
@@ -387,28 +449,34 @@ function evaluateSingleInvariant(
           };
         }
         const initialExt = extractJsonPathValues(ctx.initialStateJson, rule.path);
-        const initialVal = initialExt.values[0];
+        const allowedFromSet = new Set(rule.allowedFrom.map((v) => JSON.stringify(v)));
+        const badInitial = initialExt.values.find((v) => !allowedFromSet.has(JSON.stringify(v)));
+        const initialVal = badInitial !== undefined ? badInitial : initialExt.values[0];
         const fromAllowed =
-          initialExt.found &&
-          rule.allowedFrom.some((v) => JSON.stringify(v) === JSON.stringify(initialVal));
+          initialExt.found && initialExt.values.every((v) => allowedFromSet.has(JSON.stringify(v)));
         if (!fromAllowed) {
+          const initialDisplay = initialVal === undefined ? 'missing' : JSON.stringify(initialVal);
           return {
             name: rule.name,
             type: rule.type,
             passed: false,
             expected: `initial in [${rule.allowedFrom.map((v) => JSON.stringify(v)).join(', ')}]`,
-            actual: formatSafeSummary(JSON.stringify(initialVal), true, secrets, 80),
-            message: `Initial state ${formatSafeSummary(JSON.stringify(initialVal), true, secrets, 80)} is not in allowedFrom`,
+            actual: formatSafeSummary(initialDisplay, true, secrets, 80),
+            message: `Initial state ${formatSafeSummary(initialDisplay, true, secrets, 80)} is not in allowedFrom`,
           };
         }
       }
 
       const finalExt = extractJsonPathValues(ctx.finalStateJson, rule.path);
-      const finalVal = finalExt.values[0];
+      const allowedToSet = new Set(rule.allowedTo.map((v) => JSON.stringify(v)));
+      // Every matched value must be a valid target: with a wildcard path one bad element
+      // out of many is still a violation.
+      const badFinal = finalExt.values.find((v) => !allowedToSet.has(JSON.stringify(v)));
+      const finalVal = badFinal !== undefined ? badFinal : finalExt.values[0];
       const toAllowed =
-        finalExt.found &&
-        rule.allowedTo.some((v) => JSON.stringify(v) === JSON.stringify(finalVal));
-      const safeFinal = formatSafeSummary(JSON.stringify(finalVal), true, secrets, 80);
+        finalExt.found && finalExt.values.every((v) => allowedToSet.has(JSON.stringify(v)));
+      const finalDisplay = finalVal === undefined ? 'missing' : JSON.stringify(finalVal);
+      const safeFinal = formatSafeSummary(finalDisplay, true, secrets, 80);
       return {
         name: rule.name,
         type: rule.type,

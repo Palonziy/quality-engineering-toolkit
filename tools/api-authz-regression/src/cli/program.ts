@@ -1,10 +1,16 @@
 import { Command, CommanderError } from 'commander';
-import { resolveAllActorAuthMaterial } from '../auth/auth-provider.js';
-import { loadPolicyFile } from '../config/policy-loader.js';
+import { buildDisplayUrl, resolveAllActorAuthMaterial } from '../auth/auth-provider.js';
+import { loadPolicyFile, type LoadedPolicyResult } from '../config/policy-loader.js';
+import { AllowedEnvironmentSchema } from '../config/policy-schema.js';
 import { AuthzError, CliUsageError } from '../domain/errors.js';
-import { TOOL_VERSION, type AuthzPolicyDocument, type QualityGateConfig } from '../domain/types.js';
+import {
+  TOOL_VERSION,
+  type AuthzPolicyDocument,
+  type QualityGateConfig,
+  type ResolvedTestCase,
+} from '../domain/types.js';
 import { validateOutputPath, writeOutputFile } from '../input/file-writer.js';
-import { buildAuthorizationMatrix } from '../matrix/matrix-builder.js';
+import { buildAuthorizationMatrix, type MatrixBuildResult } from '../matrix/matrix-builder.js';
 import { computeOpenApiCoverage } from '../openapi/coverage.js';
 import { loadOpenApiFile } from '../openapi/openapi-loader.js';
 import { generateStarterPolicyYaml } from '../openapi/policy-generator.js';
@@ -13,9 +19,15 @@ import { renderHtmlReport } from '../reporters/html-reporter.js';
 import { renderJsonReport } from '../reporters/json-reporter.js';
 import { renderMarkdownReport, renderPlanMarkdown } from '../reporters/markdown-reporter.js';
 import { renderPlanTerminal, renderTerminalReport } from '../reporters/terminal-reporter.js';
+import { destroyHttpAgents, resolveTlsFilePaths } from '../runner/http-client.js';
 import { executeAuthorizationSuite } from '../runner/http-executor.js';
 import { buildAuthzReport } from '../runner/report-builder.js';
-import { assertTargetSafetyPreFlight } from '../security/safety-guards.js';
+import { sanitizeText, stripUrlCredentials } from '../security/redaction.js';
+import {
+  assertTargetSafetyPreFlight,
+  collectSafetyWarnings,
+  looksLikeProductionHostname,
+} from '../security/safety-guards.js';
 import { loadCliConfig } from './config-loader.js';
 import { EXIT_CODES } from './exit-codes.js';
 
@@ -39,6 +51,7 @@ interface RawOptions {
   failOnRegression?: boolean;
   failOnUncoveredOperations?: boolean;
   failOnError?: boolean;
+  allowUnmatchedRules?: boolean;
   maxRequests?: string;
   concurrency?: string;
   rateLimitRps?: string;
@@ -107,6 +120,62 @@ function applySafetyCliOverrides(
   return { ...policy, safety };
 }
 
+/**
+ * Fails closed when the policy would test nothing: a matrix with zero cases can never be a
+ * passing authorization regression run, and a rule that matches no actor silently tests nothing.
+ */
+function assertMatrixIsMeaningful(
+  matrix: MatrixBuildResult,
+  allowUnmatchedRules: boolean,
+  commandName: string,
+): void {
+  if (matrix.cases.length === 0) {
+    const detail = matrix.unmatchedRules
+      .map((rule) => `"${rule.policyId}": ${rule.reason}`)
+      .join('; ');
+    throw new CliUsageError(
+      `The policy expands to 0 test cases, so "${commandName}" would verify nothing.${detail ? ` Unmatched rule(s): ${detail}.` : ' Add at least one rule under "policies".'}`,
+    );
+  }
+  if (matrix.unmatchedRules.length > 0 && !allowUnmatchedRules) {
+    const detail = matrix.unmatchedRules
+      .map((rule) => `"${rule.policyId}": ${rule.reason}`)
+      .join('; ');
+    throw new CliUsageError(
+      `${String(matrix.unmatchedRules.length)} policy rule(s) match no actor and would silently test nothing: ${detail}. Fix the rule(s), or pass --allow-unmatched-rules (config: "allowUnmatchedRules": true) to continue with a warning.`,
+    );
+  }
+}
+
+/** Plan view of a case: placeholder (${VAR}) forms instead of resolved environment values. */
+function toPlanDisplayCase(tc: ResolvedTestCase): Record<string, unknown> {
+  const { templateQueryParams, templateHeaders, templateBody, ...rest } = tc;
+  return {
+    ...rest,
+    fullUrl: buildDisplayUrl(tc),
+    queryParams: templateQueryParams ?? tc.queryParams,
+    extraHeaders: templateHeaders ?? tc.extraHeaders,
+    ...(tc.requestBody !== undefined
+      ? { requestBody: templateBody !== undefined ? templateBody : tc.requestBody }
+      : {}),
+  };
+}
+
+function collectProtectedInputPaths(
+  loadedPolicy: LoadedPolicyResult,
+  loadedOpenApi: { resolvedPath: string; referencedPaths: string[] } | undefined,
+  configPath: string | null,
+): Array<string | null | undefined> {
+  return [
+    loadedPolicy.resolvedPath,
+    ...loadedPolicy.includedPaths,
+    loadedOpenApi?.resolvedPath,
+    ...(loadedOpenApi?.referencedPaths ?? []),
+    configPath,
+    ...resolveTlsFilePaths(loadedPolicy.policy.safety.tls),
+  ];
+}
+
 function writeFormatted(
   rendered: string,
   options: { output?: string; overwrite: boolean; quiet: boolean },
@@ -149,9 +218,20 @@ export function createCliProgram(io: CliIo): {
   function addCommonOptions(cmd: Command): Command {
     return cmd
       .option('-p, --policy <path>', 'Path to authorization policy YAML/JSON file')
-      .option('--openapi <path>', 'Optional path to OpenAPI 3.0/3.1 YAML/JSON specification')
+      .option(
+        '--openapi <path>',
+        'Optional path to OpenAPI 3.0/3.1 (or Swagger 2.0) YAML/JSON specification',
+      )
       .option('-c, --config <path>', 'Optional path to .authzcheckrc.json')
-      .option('--no-redact', 'Disable conservative body/message redaction')
+      .option(
+        '--no-redact',
+        'Disable heuristic redaction of response snippets (credentials configured for the run are always masked)',
+      )
+      .option(
+        '--allow-unmatched-rules',
+        'Continue (with a warning) when a policy rule matches no actor instead of failing',
+        false,
+      )
       .option('--no-color', 'Disable ANSI colors in terminal output')
       .option('-q, --quiet', 'Suppress banners and footer summaries', false);
   }
@@ -174,6 +254,9 @@ export function createCliProgram(io: CliIo): {
     const redact = isCliSource(cmd, 'redact') ? rawOpts.redact !== false : (config.redact ?? true);
     const color = isCliSource(cmd, 'color') ? rawOpts.color !== false : (config.color ?? true);
     const quiet = isCliSource(cmd, 'quiet') ? Boolean(rawOpts.quiet) : (config.quiet ?? false);
+    const allowUnmatchedRules = isCliSource(cmd, 'allowUnmatchedRules')
+      ? Boolean(rawOpts.allowUnmatchedRules)
+      : (config.allowUnmatchedRules ?? false);
 
     return {
       config,
@@ -185,6 +268,7 @@ export function createCliProgram(io: CliIo): {
       redact,
       color,
       quiet,
+      allowUnmatchedRules,
     };
   }
 
@@ -196,6 +280,10 @@ export function createCliProgram(io: CliIo): {
         '--fail-on-uncovered-operations',
         'Exit 2 if OpenAPI operations lack authorization policy coverage',
         false,
+      )
+      .option(
+        '--no-fail-on-uncovered-operations',
+        'Do not fail on uncovered OpenAPI operations (overrides the config file)',
       ),
   ).action(async (rawOpts: RawOptions) => {
     const base = resolveBaseInputs(validateCmd, rawOpts);
@@ -203,8 +291,16 @@ export function createCliProgram(io: CliIo): {
     const loadedOpenApi = base.openApiPath ? await loadOpenApiFile(base.openApiPath) : undefined;
     const matrix = buildAuthorizationMatrix(loadedPolicy.policy, loadedOpenApi?.index);
 
+    if (!base.quiet) {
+      for (const w of [...matrix.warnings, ...collectSafetyWarnings(loadedPolicy.policy)]) {
+        io.stderr(`Warning: ${sanitizeText(w)}\n`);
+      }
+    }
+    assertMatrixIsMeaningful(matrix, base.allowUnmatchedRules, 'validate');
+
     assertTargetSafetyPreFlight(loadedPolicy.policy, matrix.cases, {
       allowMutations: loadedPolicy.policy.safety.allowMutations,
+      cliFlagAvailable: false,
     });
 
     const coverage = loadedOpenApi
@@ -216,15 +312,12 @@ export function createCliProgram(io: CliIo): {
 
     if (!base.quiet) {
       io.stdout(
-        `Policy valid: ${String(matrix.cases.length)} matrix case(s) across target ${loadedPolicy.policy.target.baseUrl} (${loadedPolicy.policy.target.environment}).\n`,
+        `Policy valid: ${String(matrix.cases.length)} matrix case(s) across target ${sanitizeText(stripUrlCredentials(loadedPolicy.policy.target.baseUrl))} (${loadedPolicy.policy.target.environment}).\n`,
       );
       if (coverage) {
         io.stdout(
           `OpenAPI coverage: ${String(coverage.coveredOperations)}/${String(coverage.totalOperations)} operations (${coverage.coveragePercent.toFixed(2)}%).\n`,
         );
-      }
-      for (const w of matrix.warnings) {
-        io.stderr(`Warning: ${w}\n`);
       }
     }
 
@@ -260,11 +353,7 @@ export function createCliProgram(io: CliIo): {
     const loadedOpenApi = base.openApiPath ? await loadOpenApiFile(base.openApiPath) : undefined;
     const matrix = buildAuthorizationMatrix(loadedPolicy.policy, loadedOpenApi?.index);
 
-    const protectedPaths = [
-      loadedPolicy.resolvedPath,
-      loadedOpenApi?.resolvedPath,
-      base.configPath,
-    ];
+    const protectedPaths = collectProtectedInputPaths(loadedPolicy, loadedOpenApi, base.configPath);
     if (rawOpts.output !== undefined) {
       validateOutputPath(rawOpts.output, {
         protectedInputPaths: protectedPaths,
@@ -274,7 +363,8 @@ export function createCliProgram(io: CliIo): {
 
     let rendered: string;
     if (base.format === 'json') {
-      rendered = `${JSON.stringify({ plannedCases: matrix.cases, warnings: matrix.warnings }, null, 2)}\n`;
+      // Resolved environment values (query/header/body parameters) are never written to a plan.
+      rendered = `${JSON.stringify({ plannedCases: matrix.cases.map(toPlanDisplayCase), warnings: matrix.warnings }, null, 2)}\n`;
     } else if (base.format === 'markdown') {
       rendered = renderPlanMarkdown(matrix.cases, matrix.warnings);
     } else {
@@ -319,6 +409,10 @@ export function createCliProgram(io: CliIo): {
         'Fail with exit code 2 if OpenAPI operations lack policy coverage',
         false,
       )
+      .option(
+        '--no-fail-on-uncovered-operations',
+        'Do not fail on uncovered OpenAPI operations (overrides the config file)',
+      )
       .option('--fail-on-error', 'Fail with exit code 2 on network/timeout/safety errors', true)
       .option('--no-fail-on-error', 'Ignore runtime/network errors in exit code')
       .option('--max-requests <n>', 'Override safety.maxRequests (1-20000)')
@@ -338,16 +432,26 @@ export function createCliProgram(io: CliIo): {
     const loadedOpenApi = base.openApiPath ? await loadOpenApiFile(base.openApiPath) : undefined;
     const matrix = buildAuthorizationMatrix(effectivePolicy, loadedOpenApi?.index);
 
-    const protectedPaths = [
-      loadedPolicy.resolvedPath,
-      loadedOpenApi?.resolvedPath,
-      base.configPath,
-    ];
+    const protectedPaths = collectProtectedInputPaths(loadedPolicy, loadedOpenApi, base.configPath);
     if (rawOpts.output !== undefined) {
       validateOutputPath(rawOpts.output, {
         protectedInputPaths: protectedPaths,
         overwrite: Boolean(rawOpts.overwrite),
       });
+    }
+
+    const emitWarnings = (list: readonly string[]): void => {
+      if (base.quiet) return;
+      for (const w of list) {
+        io.stderr(`Warning: ${sanitizeText(w)}\n`);
+      }
+    };
+
+    try {
+      assertMatrixIsMeaningful(matrix, base.allowUnmatchedRules, 'run');
+    } catch (err) {
+      emitWarnings(matrix.warnings);
+      throw err;
     }
 
     const mutationsEnabled =
@@ -356,11 +460,24 @@ export function createCliProgram(io: CliIo): {
       allowMutations: Boolean(rawOpts.allowMutations),
     });
 
-    const secretsMap = await resolveAllActorAuthMaterial(effectivePolicy.actors, effectivePolicy);
-    const results = await executeAuthorizationSuite(matrix.cases, secretsMap, effectivePolicy, {
-      redact: base.redact,
-      ...(loadedOpenApi?.index ? { openApiIndex: loadedOpenApi.index } : {}),
-    });
+    const safetyWarnings = collectSafetyWarnings(effectivePolicy);
+    const runtimeWarnings: string[] = [];
+    let results;
+    try {
+      const secretsMap = await resolveAllActorAuthMaterial(effectivePolicy.actors, effectivePolicy);
+      results = await executeAuthorizationSuite(matrix.cases, secretsMap, effectivePolicy, {
+        redact: base.redact,
+        extraSecretValues: loadedPolicy.sensitiveValues,
+        onWarning: (message) => runtimeWarnings.push(message),
+        ...(loadedOpenApi?.index ? { openApiIndex: loadedOpenApi.index } : {}),
+      });
+    } catch (err) {
+      // The run is aborted without a report; make sure nothing that was noticed gets lost.
+      emitWarnings([...safetyWarnings, ...runtimeWarnings]);
+      throw err;
+    } finally {
+      destroyHttpAgents();
+    }
 
     const qualityGate: QualityGateConfig = {
       failOnRegression: isCliSource(runCmd, 'failOnRegression')
@@ -378,7 +495,7 @@ export function createCliProgram(io: CliIo): {
       policy: effectivePolicy,
       plannedCases: matrix.cases,
       results,
-      warnings: matrix.warnings,
+      warnings: [...matrix.warnings, ...safetyWarnings, ...runtimeWarnings],
       durationMs: Date.now() - startTimeMs,
       ...(loadedOpenApi ? { openApiIndex: loadedOpenApi.index } : {}),
       mutationsEnabled,
@@ -437,13 +554,20 @@ export function createCliProgram(io: CliIo): {
   program
     .command('init')
     .description(
-      'Generate a starter authz-policy.yaml (optionally scaffolded from OpenAPI 3.0/3.1)',
+      'Generate a starter authz-policy.yaml (optionally scaffolded from OpenAPI 3.x / Swagger 2.0)',
     )
-    .option('--openapi <path>', 'Optional path to OpenAPI 3.0/3.1 YAML/JSON specification')
+    .option(
+      '--openapi <path>',
+      'Optional path to OpenAPI 3.0/3.1 (or Swagger 2.0) YAML/JSON specification',
+    )
     .option('-o, --output <path>', 'Output policy file path', 'authz-policy.yaml')
     .option('--overwrite', 'Allow overwriting an existing policy file', false)
     .option('--base-url <url>', 'Target baseUrl placeholder or URL', '${API_BASE_URL}')
-    .option('--environment <env>', 'Target environment (local/dev/test/ci/staging)', 'local')
+    .option(
+      '--environment <env>',
+      'Target environment (local/dev/development/test/ci/staging/sandbox)',
+      'local',
+    )
     .action(
       async (opts: {
         openapi?: string;
@@ -452,6 +576,39 @@ export function createCliProgram(io: CliIo): {
         baseUrl?: string;
         environment?: string;
       }) => {
+        if (opts.environment !== undefined) {
+          const envCheck = AllowedEnvironmentSchema.safeParse(opts.environment);
+          if (!envCheck.success) {
+            throw new CliUsageError(
+              `Invalid --environment "${sanitizeText(opts.environment)}". Supported: ${AllowedEnvironmentSchema.options.join(', ')} (production targets are refused by design).`,
+            );
+          }
+        }
+        if (opts.baseUrl !== undefined && !/\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(opts.baseUrl)) {
+          let parsedBase: URL;
+          try {
+            parsedBase = new URL(opts.baseUrl);
+          } catch {
+            throw new CliUsageError(
+              'Invalid --base-url: expected an http(s) URL or a ${PLACEHOLDER} such as ${API_BASE_URL}.',
+            );
+          }
+          if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
+            throw new CliUsageError(
+              'Invalid --base-url: only http: and https: URLs are supported.',
+            );
+          }
+          if (parsedBase.username !== '' || parsedBase.password !== '') {
+            throw new CliUsageError(
+              'Invalid --base-url: the URL must not embed credentials (user:password@host).',
+            );
+          }
+          if (looksLikeProductionHostname(parsedBase.hostname)) {
+            throw new CliUsageError(
+              `Safety refusal: --base-url hostname "${parsedBase.hostname}" matches production naming pattern.`,
+            );
+          }
+        }
         const loadedOpenApi = opts.openapi ? await loadOpenApiFile(opts.openapi) : undefined;
         const yamlContent = generateStarterPolicyYaml(loadedOpenApi?.index, {
           ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
@@ -459,7 +616,10 @@ export function createCliProgram(io: CliIo): {
         });
         const outputPath = opts.output ?? 'authz-policy.yaml';
         const written = writeOutputFile(outputPath, yamlContent, {
-          protectedInputPaths: [loadedOpenApi?.resolvedPath],
+          protectedInputPaths: [
+            loadedOpenApi?.resolvedPath,
+            ...(loadedOpenApi?.referencedPaths ?? []),
+          ],
           overwrite: Boolean(opts.overwrite),
         });
         io.stdout(`Generated starter authorization policy at ${written}\n`);
@@ -495,12 +655,12 @@ export async function runCli(argv: string[], customIo?: Partial<CliIo>): Promise
     }
 
     if (err instanceof AuthzError) {
-      io.stderr(`Error: ${err.message}\n`);
+      io.stderr(`Error: ${sanitizeText(err.message)}\n`);
       return err.exitCode;
     }
 
     const message = err instanceof Error ? err.message : String(err);
-    io.stderr(`Unexpected error: ${message}\n`);
+    io.stderr(`Unexpected error: ${sanitizeText(message)}\n`);
     return EXIT_CODES.INTERNAL_ERROR;
   }
 }

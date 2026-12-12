@@ -23,6 +23,50 @@ export interface RawHttpResponse {
   truncated: boolean;
 }
 
+/** Raised when a request exceeds safety.timeoutMs (connect, headers or body). */
+export class HttpTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`Request timed out after ${String(timeoutMs)}ms`);
+    this.name = 'TimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * Dedicated agents. They are created without any proxy configuration, so — unlike Node's global
+ * agent under NODE_USE_ENV_PROXY=1 — HTTP(S)_PROXY can never reroute a credentialed request away
+ * from the allowlisted, DNS-pinned address.
+ */
+let directHttpAgent: http.Agent | null = null;
+let directHttpsAgent: https.Agent | null = null;
+
+function getHttpAgent(): http.Agent {
+  directHttpAgent ??= new http.Agent({ keepAlive: true });
+  return directHttpAgent;
+}
+
+function getHttpsAgent(): https.Agent {
+  directHttpsAgent ??= new https.Agent({ keepAlive: true });
+  return directHttpsAgent;
+}
+
+/** Closes pooled keep-alive sockets. Safe to call repeatedly; agents are recreated on demand. */
+export function destroyHttpAgents(): void {
+  directHttpAgent?.destroy();
+  directHttpsAgent?.destroy();
+  directHttpAgent = null;
+  directHttpsAgent = null;
+}
+
+export function resolveTlsFilePaths(tls?: TlsConfig): string[] {
+  if (!tls) return [];
+  return [tls.caFile, tls.certFile, tls.keyFile]
+    .filter((p): p is string => typeof p === 'string' && p.length > 0)
+    .map((p) => path.resolve(p));
+}
+
 function readTlsPemFile(filePath: string, label: string): Buffer {
   if (filePath.includes('\0')) {
     throw new InputFileError(`Invalid null byte in TLS ${label} path.`);
@@ -74,6 +118,10 @@ export async function dispatchPinnedHttpRequest(options: {
 }): Promise<RawHttpResponse> {
   const { url, method, headers, body, timeoutMs, maxResponseBytes, pinnedAddress, tlsOptions } =
     options;
+  if (url.username !== '' || url.password !== '') {
+    // Node would silently turn userinfo into an "Authorization: Basic" header.
+    throw new Error('Refusing to send a request to a URL that embeds credentials (userinfo).');
+  }
   const isHttps = url.protocol === 'https:';
 
   return new Promise<RawHttpResponse>((resolve, reject) => {
@@ -82,12 +130,22 @@ export async function dispatchPinnedHttpRequest(options: {
     if (body !== undefined) {
       reqHeaders['content-length'] = String(Buffer.byteLength(body, 'utf8'));
     }
+    let settled = false;
+
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (signal.aborted) {
+        reject(new HttpTimeoutError(timeoutMs));
+        return;
+      }
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
 
     const handleResponse = (res: http.IncomingMessage) => {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let truncated = false;
-      let settled = false;
 
       const finish = () => {
         if (settled) return;
@@ -119,8 +177,8 @@ export async function dispatchPinnedHttpRequest(options: {
             totalBytes += remaining;
           }
           truncated = true;
-          res.destroy();
           finish();
+          res.destroy();
           return;
         }
         chunks.push(chunk);
@@ -128,12 +186,14 @@ export async function dispatchPinnedHttpRequest(options: {
       });
 
       res.on('end', finish);
-      res.on('close', finish);
-      res.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        reject(err);
+      res.on('close', () => {
+        if (res.complete || truncated) {
+          finish();
+        } else {
+          fail(new Error('Response stream closed before the body completed.'));
+        }
       });
+      res.on('error', fail);
     };
 
     const baseOpts = {
@@ -144,12 +204,14 @@ export async function dispatchPinnedHttpRequest(options: {
     };
 
     const req = isHttps
-      ? https.request(url, { ...baseOpts, ...(tlsOptions ?? {}) }, handleResponse)
-      : http.request(url, baseOpts, handleResponse);
+      ? https.request(
+          url,
+          { ...baseOpts, ...(tlsOptions ?? {}), agent: getHttpsAgent() },
+          handleResponse,
+        )
+      : http.request(url, { ...baseOpts, agent: getHttpAgent() }, handleResponse);
 
-    req.on('error', (err) => {
-      reject(err);
-    });
+    req.on('error', fail);
 
     if (body !== undefined) {
       req.write(body);

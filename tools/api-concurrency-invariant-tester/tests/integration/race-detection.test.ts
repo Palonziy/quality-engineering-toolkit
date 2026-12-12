@@ -196,7 +196,8 @@ scenario:
     body:
       productId: \${skuName}-\${OP_ID}-\${WORKER_INDEX}
       quantity: 1
-    expectedSuccessStatuses: [201, 409]
+    expectedSuccessStatuses: [201]
+    expectedConflictStatuses: [409]
   invariants:
     - name: min-zero
       type: min-successful-operations

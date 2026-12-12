@@ -12,6 +12,7 @@ import {
   type QualityGateResult,
   type ResolvedTestCase,
 } from '../domain/types.js';
+import { stripUrlCredentials } from '../security/redaction.js';
 import { computeOpenApiCoverage } from '../openapi/coverage.js';
 
 function round2(n: number): number {
@@ -152,7 +153,7 @@ export function buildAuthzReport(context: {
       version: TOOL_VERSION,
     },
     target: {
-      baseUrl: policy.target.baseUrl,
+      baseUrl: stripUrlCredentials(policy.target.baseUrl),
       environment: policy.target.environment,
       openApiSpecVersion: openApiIndex ? openApiIndex.specVersion : null,
       mutationsEnabled: context.mutationsEnabled,

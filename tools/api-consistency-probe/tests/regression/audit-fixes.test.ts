@@ -226,7 +226,7 @@ describe('audit regression fixes and protocol extensions', () => {
       checkMonotonicityRules(rules, { v: '', s: '0.0.1bad' }, true, {}, mState).regressed,
     ).toBe(false);
     expect(checkMonotonicityRules(rules, { v: 1.5, s: '1.2.3' }, true, {}, mState).regressed).toBe(
-      false,
+      true,
     );
   });
 
@@ -325,7 +325,7 @@ scenario:
         res.end(
           JSON.stringify({
             access_token: `oauth_tok_${String(tokenIssueCount)}`,
-            expires_in: 1, // < 15s leeway -> refreshes on use!
+            expires_in: 0.05, // short lifetime triggers proportional-leeway refresh during suite
           }),
         );
         return;

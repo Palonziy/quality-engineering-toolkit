@@ -10,31 +10,73 @@ export interface MarkdownRenderOptions {
   maxDisplay?: number;
 }
 
-function escapeMdText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\\/g, '\\\\')
-    .replace(/\|/g, '\\|')
-    .replace(/`/g, '\\`')
-    .replace(/\[/g, '\\[')
-    .replace(/\]/g, '\\]')
-    .replace(/\r?\n/g, ' ');
+const ZERO_WIDTH_SPACE = '&#8203;';
+
+const MD_ENTITY_REPLACEMENTS: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  // A zero-width space after the trigger character stops GitHub from turning the text into a
+  // user/team mention (which notifies people) or an issue/PR reference (which adds a
+  // cross-reference to that issue). Backslash escapes do not prevent either.
+  '@': `@${ZERO_WIDTH_SPACE}`,
+  '#': `#${ZERO_WIDTH_SPACE}`,
+};
+
+/**
+ * Escapes untrusted single-line text for use inside GitHub Flavored Markdown (a table cell or
+ * a list item) so it renders as literal text: no HTML, emphasis, code spans, links, images,
+ * table cell breaks, mentions, issue references or auto-linked URLs.
+ */
+export function escapeMdText(value: string): string {
+  const escaped = value
+    .replace(/\r?\n|\r/g, ' ')
+    .replace(/[&<>@#]/g, (char) => MD_ENTITY_REPLACEMENTS[char] ?? char)
+    .replace(/[\\`*_[\]|~$]/g, '\\$&')
+    .replace(/:\/\//g, `:${ZERO_WIDTH_SPACE}//`)
+    .replace(/www\./gi, (match) => `${match.slice(0, 3)}${ZERO_WIDTH_SPACE}.`);
+  // Text is placed right after a list marker or a cell delimiter; keep a leading list marker
+  // from opening a nested list.
+  return escaped.replace(/^(?:[-+]|\d{1,9}(?=[.)]))/, (marker) =>
+    /^\d/.test(marker) ? `${marker}\\` : `\\${marker}`,
+  );
 }
 
-function formatInlineCode(value: string): string {
-  const sanitized = value.replace(/\r?\n/g, ' ');
-  if (!sanitized.includes('`')) {
-    return `\`${sanitized}\``;
+export interface InlineCodeOptions {
+  /** Inside a table row a literal pipe ends the cell even within a code span. */
+  tableCell?: boolean;
+}
+
+/**
+ * Wraps untrusted text in a code span whose delimiter is one backtick longer than the longest
+ * backtick run in the content, so the content can never close the span.
+ */
+export function formatInlineCode(value: string, options: InlineCodeOptions = {}): string {
+  const singleLine = value.replace(/\r?\n|\r/g, ' ');
+  if (singleLine.includes('##[')) {
+    // A code span cannot escape anything, and "##[" would be read as a workflow command when
+    // the Markdown is printed in a GitHub Actions log.
+    return escapeMdText(singleLine);
   }
-  const padded =
-    sanitized.startsWith('`') || sanitized.endsWith('`') ? ` ${sanitized} ` : sanitized;
-  return `\`\`${padded}\`\``;
+  const content = options.tableCell ? singleLine.replace(/\|/g, '\\|') : singleLine;
+  let longestRun = 0;
+  for (const run of content.match(/`+/g) ?? []) {
+    longestRun = Math.max(longestRun, run.length);
+  }
+  const fence = '`'.repeat(longestRun + 1);
+  // A span may not start or end with a backtick (it would merge with the delimiter) and may
+  // not be empty; CommonMark strips one space of padding from each side.
+  const needsPadding =
+    content.trim().length === 0 || content.startsWith('`') || content.endsWith('`');
+  return needsPadding ? `${fence} ${content} ${fence}` : `${fence}${content}${fence}`;
+}
+
+function formatCellCode(value: string): string {
+  return formatInlineCode(value, { tableCell: true });
 }
 
 function formatLocationCell(test: AnalyzedTestCase): string {
-  return formatInlineCode(formatLocationPath(test.file, test.line, test.repeatIndex));
+  return formatCellCode(formatLocationPath(test.file, test.line, test.repeatIndex));
 }
 
 export function renderMarkdownReport(
@@ -113,7 +155,7 @@ export function renderMarkdownReport(
       lines.push('| --- | --- | ---: | ---: | ---: | --- |');
       for (const item of report.history.topChronicFlakyTests) {
         lines.push(
-          `| ${escapeMdText(item.fullTitle)} | ${escapeMdText(item.projectName)} | ${String(item.flakyRuns)} | ${String(item.runs)} | ${item.flakyRateAcrossRunsPercent.toFixed(1)}% | ${formatInlineCode(item.lastOutcome)} |`,
+          `| ${escapeMdText(item.fullTitle)} | ${escapeMdText(item.projectName)} | ${String(item.flakyRuns)} | ${String(item.runs)} | ${item.flakyRateAcrossRunsPercent.toFixed(1)}% | ${formatCellCode(item.lastOutcome)} |`,
         );
       }
       lines.push('');
@@ -157,7 +199,7 @@ export function renderMarkdownReport(
     lines.push('| --- | --- | --- | --- | ---: | --- |');
     for (const test of visible) {
       lines.push(
-        `| ${escapeMdText(test.fullTitle)} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${formatInlineCode(test.subStatus)} | ${String(test.attemptCount)} | ${escapeMdText(test.primaryErrorSummary ?? '-')} |`,
+        `| ${escapeMdText(test.fullTitle)} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${formatCellCode(test.subStatus)} | ${String(test.attemptCount)} | ${escapeMdText(test.primaryErrorSummary ?? '-')} |`,
       );
     }
     if (omittedCount > 0) {
@@ -197,7 +239,7 @@ export function renderMarkdownReport(
     lines.push('| --- | --- | --- | --- |');
     for (const test of visible) {
       lines.push(
-        `| ${escapeMdText(test.fullTitle)} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${formatInlineCode(test.subStatus)} |`,
+        `| ${escapeMdText(test.fullTitle)} | ${escapeMdText(test.projectName)} | ${formatLocationCell(test)} | ${formatCellCode(test.subStatus)} |`,
       );
     }
     if (omittedCount > 0) {
@@ -237,7 +279,7 @@ export function renderMarkdownReport(
     report.slowestTests.forEach((entry, index) => {
       const slowFlag = entry.exceedsSlowThreshold ? ' `[SLOW]`' : '';
       lines.push(
-        `| ${String(index + 1)} | ${escapeMdText(entry.fullTitle)} | ${escapeMdText(entry.projectName)} | ${formatInlineCode(formatLocationPath(entry.file, entry.line))} | ${formatInlineCode(entry.outcome)} | ${String(entry.attemptCount)} | ${formatDuration(entry.totalDurationMs)}${slowFlag} |`,
+        `| ${String(index + 1)} | ${escapeMdText(entry.fullTitle)} | ${escapeMdText(entry.projectName)} | ${formatCellCode(formatLocationPath(entry.file, entry.line))} | ${formatCellCode(entry.outcome)} | ${String(entry.attemptCount)} | ${formatDuration(entry.totalDurationMs)}${slowFlag} |`,
       );
     });
     lines.push('');
@@ -274,7 +316,7 @@ export function renderMarkdownReport(
     lines.push('| --- | --- | ---: | ---: | --- |');
     for (const check of report.qualityGate.checks) {
       lines.push(
-        `| ${formatInlineCode(check.rule)} | ${check.passed ? 'PASS' : 'FAIL'} | ${String(check.actual)} | ${String(check.threshold)} | ${escapeMdText(check.message)} |`,
+        `| ${formatCellCode(check.rule)} | ${check.passed ? 'PASS' : 'FAIL'} | ${String(check.actual)} | ${String(check.threshold)} | ${escapeMdText(check.message)} |`,
       );
     }
     lines.push('');

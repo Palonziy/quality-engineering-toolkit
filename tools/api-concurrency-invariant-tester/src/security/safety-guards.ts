@@ -26,7 +26,16 @@ export const AllowedEnvironmentValues = [
 export interface VerifiedTargetAddress {
   address: string;
   family: 4 | 6;
+  /** Every validated record for the host (the first entry equals address/family). */
+  all?: Array<{ address: string; family: 4 | 6 }>;
 }
+
+/** Injectable resolver so tests can exercise DNS pinning without real DNS. */
+export type DnsLookupAll = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+const defaultDnsLookupAll: DnsLookupAll = (hostname) => dns.lookup(hostname, { all: true });
 
 function normalizeIpv4Tuple(ip: string): [number, number, number, number] | null {
   const parts = ip.split('.');
@@ -110,9 +119,44 @@ function extractEmbeddedIpv4FromIpv6(clean: string): string | null {
   return null;
 }
 
-export function isProductionHostname(hostname: string): boolean {
+const PRODUCTION_TOKEN = /^(?:prod|production|prd|live)\d*$/;
+const NEGATING_TOKENS = new Set(['non', 'not', 'no', 'pre']);
+
+/**
+ * Name heuristic for production hosts. It looks at every dot/dash/underscore separated
+ * token of the hostname: `prod`, `production`, `prd` and `live` (optionally followed by
+ * digits, e.g. `prod2`) mark the host as production, unless the token directly before it
+ * in the same DNS label negates it (`non-prod`, `pre-prod`, `not-production`).
+ *
+ * This is a guard against accidents, not proof: a production host with a neutral name
+ * (api.example.com) cannot be recognised. Hosts listed in `nonProductionHosts` are exempt,
+ * which is the explicit override for false positives.
+ */
+export function isProductionHostname(
+  hostname: string,
+  nonProductionHosts: ReadonlyArray<string> = [],
+): boolean {
   const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return /(?:^|[._-])(?:prod|production)(?:[._-]|$)/i.test(clean);
+  if (net.isIP(clean) !== 0) {
+    return false;
+  }
+  if (nonProductionHosts.some((h) => h.trim().toLowerCase() === clean)) {
+    return false;
+  }
+  for (const label of clean.split('.')) {
+    const tokens = label.split(/[-_]/);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i] ?? '';
+      if (!PRODUCTION_TOKEN.test(token)) {
+        continue;
+      }
+      const previous = i > 0 ? (tokens[i - 1] ?? '') : '';
+      if (!NEGATING_TOKENS.has(previous)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function isLoopbackAddress(rawHostOrIp: string): boolean {
@@ -233,9 +277,12 @@ export function assertUrlSafetyPreFlight(
     );
   }
 
-  if (!label.startsWith('auth.') && isProductionHostname(hostClean)) {
+  // Token/login endpoints are exempt from the name heuristic (an identity provider is
+  // commonly a shared production service); the exemption applies both when a policy is
+  // validated and when the auth request is dispatched (label "auth.<name>...").
+  if (!label.startsWith('auth.') && isProductionHostname(hostClean, safety.nonProductionHosts)) {
     throw new CliUsageError(
-      `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern.`,
+      `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern. If this host is not production, list it under safety.nonProductionHosts.`,
     );
   }
 
@@ -265,21 +312,75 @@ export function assertUrlSafetyPreFlight(
         `Safety refusal: private/link-local IP "${hostClean}" in ${label} blocked unless "safety.allowPrivateNetworkHosts: true" is declared.`,
       );
     }
+    if (
+      environment === 'local' &&
+      !label.startsWith('auth.') &&
+      !isPrivateOrLinkLocalIp(hostClean)
+    ) {
+      throw new CliUsageError(
+        `Safety refusal: target.environment is "local" but ${label} points at public address "${hostClean}". Declare the real environment (dev, test, ci, staging or sandbox).`,
+      );
+    }
   }
 }
 
-export function estimateWorstCaseRequests(policy: RacePolicyDocument): number {
+function countPollAttempts(poll: { intervalMs: number; timeoutMs: number } | undefined): number {
+  if (!poll) {
+    return 1;
+  }
+  return Math.min(200, Math.ceil(poll.timeoutMs / Math.max(1, poll.intervalMs)) + 1);
+}
+
+export interface RequestVolumeEstimate {
+  total: number;
+  perTrial: number;
+  trials: number;
+  authRequests: number;
+  breakdown: string;
+}
+
+/**
+ * Worst-case number of HTTP requests a run can send. Includes every poll attempt of
+ * initialState/finalState/reconcile, the cleanup request, auth token/login requests and,
+ * when redirects are followed, the maximum number of redirect hops per request.
+ */
+export function estimateRequestVolume(policy: RacePolicyDocument): RequestVolumeEstimate {
   const { scenario } = policy;
   const setupReqs = scenario.setup?.length ?? 0;
-  const initReqs = scenario.initialState ? 1 : 0;
+  const initReqs = scenario.initialState ? countPollAttempts(scenario.initialState.poll) : 0;
   const opReqs = scenario.concurrency.workers * scenario.concurrency.iterationsPerWorker;
-  const reconcileReqs = scenario.reconcile ? 1 : 0;
-  const finalReqs = scenario.finalState ? 1 : 0;
+  const reconcileReqs = scenario.reconcile ? countPollAttempts(scenario.reconcile.poll) : 0;
+  const finalReqs = scenario.finalState ? countPollAttempts(scenario.finalState.poll) : 0;
   const cleanupReqs = scenario.cleanup?.enabled ? 1 : 0;
-  return (
-    scenario.concurrency.trials *
-    (setupReqs + initReqs + opReqs + reconcileReqs + finalReqs + cleanupReqs)
-  );
+  const hopFactor = policy.safety.followRedirects === 'never' ? 1 : 1 + MAX_REDIRECT_HOPS;
+  const perTrial =
+    (setupReqs + initReqs + opReqs + reconcileReqs + finalReqs + cleanupReqs) * hopFactor;
+  const authRequests = Object.values(policy.auth).filter(
+    (a) => a.type === 'oauth2ClientCredentials' || a.type === 'login',
+  ).length;
+  const trials = scenario.concurrency.trials;
+  const parts = [
+    `setup=${String(setupReqs)}`,
+    `initialState=${String(initReqs)}`,
+    `operations=${String(opReqs)}`,
+    `reconcile=${String(reconcileReqs)}`,
+    `finalState=${String(finalReqs)}`,
+    `cleanup=${String(cleanupReqs)}`,
+  ];
+  const breakdown = `${String(trials)} trial(s) x (${parts.join(' + ')})${hopFactor > 1 ? ` x ${String(hopFactor)} (redirect hops)` : ''} + auth=${String(authRequests)}`;
+  return {
+    total: trials * perTrial + authRequests,
+    perTrial,
+    trials,
+    authRequests,
+    breakdown,
+  };
+}
+
+export const MAX_REDIRECT_HOPS = 5;
+
+export function estimateWorstCaseRequests(policy: RacePolicyDocument): number {
+  return estimateRequestVolume(policy).total;
 }
 
 export function assertPolicySafetyPreFlight(
@@ -332,10 +433,10 @@ export function assertPolicySafetyPreFlight(
     );
   }
 
-  const worstCase = estimateWorstCaseRequests(policy);
-  if (worstCase > policy.safety.maxTotalRequests) {
+  const volume = estimateRequestVolume(policy);
+  if (volume.total > policy.safety.maxTotalRequests) {
     throw new CliUsageError(
-      `Safety refusal: worst-case request volume (${String(worstCase)}) exceeds safety.maxTotalRequests (${String(policy.safety.maxTotalRequests)}).`,
+      `Safety refusal: worst-case request volume (${String(volume.total)}) exceeds safety.maxTotalRequests (${String(policy.safety.maxTotalRequests)}). Worst case = ${volume.breakdown}; poll attempts count as ceil(timeoutMs / intervalMs) + 1.`,
     );
   }
 }
@@ -344,6 +445,7 @@ export async function verifyTargetAddressPreConnect(
   rawUrl: string,
   safety: SafetyConfig,
   environment: AllowedEnvironment,
+  lookupAll: DnsLookupAll = defaultDnsLookupAll,
 ): Promise<VerifiedTargetAddress | null> {
   const url = new URL(rawUrl);
   const hostClean = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
@@ -374,7 +476,10 @@ export async function verifyTargetAddressPreConnect(
     return null;
   }
 
-  const resolved = await dns.lookup(hostClean, { all: true });
+  const resolved = await lookupAll(hostClean);
+  if (resolved.length === 0) {
+    throw new Error(`DNS resolution for "${hostClean}" returned no addresses.`);
+  }
   for (const record of resolved) {
     if (isCloudMetadataIp(record.address)) {
       throw new Error(`DNS resolution returned blocked metadata IP "${record.address}".`);
@@ -389,6 +494,21 @@ export async function verifyTargetAddressPreConnect(
       );
     }
   }
-  const first = resolved[0];
-  return first ? { address: first.address, family: first.family === 6 ? 6 : 4 } : null;
+  if (
+    environment === 'local' &&
+    resolved.some((record) => !isPrivateOrLinkLocalIp(record.address))
+  ) {
+    throw new Error(
+      `target.environment is "local" but "${hostClean}" resolves to a public address; declare the real environment (dev, test, ci, staging or sandbox).`,
+    );
+  }
+  // Every record was validated above, so all of them are pinned: the connection can fall
+  // back to another validated address (e.g. IPv4 when IPv6 is unreachable) without a second,
+  // unvalidated DNS lookup.
+  const all: Array<{ address: string; family: 4 | 6 }> = resolved.map((record) => ({
+    address: record.address,
+    family: record.family === 6 ? 6 : 4,
+  }));
+  const first = all[0];
+  return first ? { address: first.address, family: first.family, all } : null;
 }

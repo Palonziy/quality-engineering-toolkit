@@ -271,15 +271,17 @@ pub fn shannon_entropy(s: &str) -> f64 {
         .sum()
 }
 
-const EXCLUDED_EMAIL_SUFFIXES: &[&str] = &[
+/// Reserved documentation / test domains (RFC 2606, RFC 6761). Matching is anchored on a
+/// label boundary so `evil-example.com` or `notexample.com` are still reported.
+const EXCLUDED_EMAIL_DOMAINS: &[&str] = &[
     "example.com",
     "example.org",
     "example.net",
-    ".example",
-    ".test",
-    ".invalid",
-    ".localhost",
-    ".local",
+    "example",
+    "test",
+    "invalid",
+    "localhost",
+    "local",
 ];
 const ASSET_TLDS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "svg", "webp", "js", "css", "ico", "map", "woff", "woff2",
@@ -291,25 +293,126 @@ pub fn email_reportable(email: &str) -> bool {
         return false;
     };
     let d = domain.to_ascii_lowercase();
-    if EXCLUDED_EMAIL_SUFFIXES
-        .iter()
-        .any(|suffix| d == suffix.trim_start_matches('.') || d.ends_with(suffix))
-    {
+    if EXCLUDED_EMAIL_DOMAINS.iter().any(|reserved| {
+        d == *reserved
+            || d.strip_suffix(reserved)
+                .is_some_and(|head| head.ends_with('.'))
+    }) {
         return false;
     }
     let tld = d.rsplit('.').next().unwrap_or_default();
     !ASSET_TLDS.contains(&tld)
 }
 
-/// Recognises placeholders and already-sanitized values so they are never reported.
-#[must_use]
-pub fn is_placeholder(value: &str) -> bool {
-    let t = value.trim().trim_matches(|c| c == '"' || c == '\'');
-    if t.chars().count() < 3 {
+fn alnum_count(s: &str) -> usize {
+    s.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// Removes redaction markers written by this tool (`[REDACTED]`, the configured
+/// replacement, `[hash:sha256:<16 hex>]`). Returns the remainder and whether any marker
+/// was present.
+fn strip_redaction_markers(value: &str, replacement: &str) -> (String, bool) {
+    let mut out = value.to_string();
+    let mut found = false;
+    if !replacement.is_empty() && out.contains(replacement) {
+        out = out.replace(replacement, "");
+        found = true;
+    }
+    loop {
+        let lower = out.to_ascii_lowercase();
+        if let Some(pos) = lower.find("[redacted]") {
+            out.replace_range(pos..pos + "[redacted]".len(), "");
+            found = true;
+            continue;
+        }
+        if let Some(pos) = lower.find("[hash:sha256:") {
+            let digest_start = pos + "[hash:sha256:".len();
+            let digest_end = digest_start + 16;
+            let well_formed = lower
+                .get(digest_start..digest_end)
+                .is_some_and(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
+                && lower.as_bytes().get(digest_end) == Some(&b']');
+            if well_formed {
+                out.replace_range(pos..=digest_end, "");
+                found = true;
+                continue;
+            }
+        }
+        break;
+    }
+    (out, found)
+}
+
+fn is_template_reference(t: &str) -> bool {
+    let inner = if let Some(i) = t.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        i
+    } else if let Some(i) = t.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
+        i
+    } else {
+        return false;
+    };
+    let inner = inner.trim();
+    !inner.is_empty()
+        && inner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$' || c == '.')
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | ' ' | '$'))
+}
+
+fn is_angle_placeholder(t: &str) -> bool {
+    t.strip_prefix('<')
+        .and_then(|r| r.strip_suffix('>'))
+        .is_some_and(|inner| {
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '_' | '-'))
+        })
+}
+
+fn is_percent_variable(t: &str) -> bool {
+    t.strip_prefix('%')
+        .and_then(|r| r.strip_suffix('%'))
+        .is_some_and(|inner| {
+            inner
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+}
+
+/// Shapes produced by the partial-mask action: `a***@domain` or a value that is mostly `*`.
+fn is_masked_shape(t: &str) -> bool {
+    let total = t.chars().count();
+    let stars = t.chars().filter(|&c| c == '*').count();
+    if !t.contains("***") {
+        return false;
+    }
+    if stars * 2 >= total {
         return true;
     }
-    let l = t.to_ascii_lowercase();
-    if l.contains("[redacted") || l.contains("[hash:sha256:") {
+    t.split_once('@')
+        .is_some_and(|(local, _)| local.chars().count() <= 4 && local.ends_with("***"))
+}
+
+/// Recognises placeholders and already-sanitized values so they are never reported.
+///
+/// A value that merely *contains* a redaction marker is not a placeholder: the markers are
+/// stripped first and whatever is left must be (almost) empty.
+#[must_use]
+pub fn is_placeholder(value: &str, replacement: &str) -> bool {
+    let t = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let (remainder, had_marker) = strip_redaction_markers(t, replacement);
+    if had_marker {
+        return alnum_count(&remainder) < 3;
+    }
+    if t.chars().count() < 3 {
         return true;
     }
     if t.chars()
@@ -317,14 +420,15 @@ pub fn is_placeholder(value: &str) -> bool {
     {
         return true;
     }
-    if (t.starts_with('<') && t.ends_with('>'))
-        || (t.starts_with("${") && t.ends_with('}'))
-        || (t.starts_with("{{") && t.ends_with("}}"))
-        || (t.len() > 2 && t.starts_with('%') && t.ends_with('%'))
+    if is_masked_shape(t)
+        || is_angle_placeholder(t)
+        || is_template_reference(t)
+        || is_percent_variable(t)
     {
         return true;
     }
-    matches!(
+    let l = t.to_ascii_lowercase();
+    if matches!(
         l.as_str(),
         "null"
             | "none"
@@ -345,8 +449,87 @@ pub fn is_placeholder(value: &str) -> bool {
             | "value"
             | "dummy"
             | "sample"
-    ) || l.starts_with("your_")
-        || l.starts_with("your-")
+    ) {
+        return true;
+    }
+    l.strip_prefix("your_")
+        .or_else(|| l.strip_prefix("your-"))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_' || c == '-')
+        })
+}
+
+/// Values on the right-hand side of an assignment that reference a secret instead of
+/// containing one (environment lookups, shell variables, type names, booleans).
+#[must_use]
+pub fn looks_like_reference(value: &str) -> bool {
+    let v = value.trim();
+    let l = v.to_ascii_lowercase();
+    if matches!(
+        l.as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "undefined"
+            | "required"
+            | "optional"
+            | "string"
+            | "bytes"
+            | "boolean"
+            | "number"
+            | "object"
+            | "text"
+            | "varchar"
+            | "hidden"
+            | "bearer"
+            | "basic"
+            | "enabled"
+            | "disabled"
+            | "missing"
+            | "invalid"
+            | "expired"
+            | "masked"
+            | "omitted"
+            | "filtered"
+            | "[filtered]"
+            | "[masked]"
+    ) {
+        return true;
+    }
+    if let Some(rest) = v.strip_prefix('$')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && rest.chars().next().is_some_and(|c| !c.is_ascii_digit())
+    {
+        return true;
+    }
+    [
+        "process.env",
+        "os.environ",
+        "os.getenv",
+        "system.getenv",
+        "env.",
+        "secrets.",
+        "vars.",
+        "getpass",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+        || v.ends_with("()")
+}
+
+/// North American Numbering Plan plausibility for `NXX-NXX-XXXX`.
+#[must_use]
+pub fn us_phone_plausible(value: &str) -> bool {
+    let d = digits_only(value);
+    d.len() == 10
+        && d.first().is_some_and(|&a| a >= 2)
+        && d.get(3).is_some_and(|&e| e >= 2)
+        && d.get(1..3) != Some(&[1, 1])
 }
 
 #[cfg(test)]
@@ -420,14 +603,62 @@ mod tests {
 
     #[test]
     fn placeholders_and_emails() {
-        assert!(is_placeholder("[REDACTED]"));
-        assert!(is_placeholder("${API_TOKEN}"));
-        assert!(is_placeholder("********"));
-        assert!(!is_placeholder("Hunter2!Secret"));
+        assert!(is_placeholder("[REDACTED]", "[REDACTED]"));
+        assert!(is_placeholder("${API_TOKEN}", "[REDACTED]"));
+        assert!(is_placeholder("********", "[REDACTED]"));
+        assert!(!is_placeholder("Hunter2!Secret", "[REDACTED]"));
         assert!(email_reportable("alice@gmail.com"));
         assert!(!email_reportable("qa@example.com"));
         assert!(!email_reportable("logo@2x.png"));
         assert!(shannon_entropy("aaaaaaaa") < 1.0);
         assert!(shannon_entropy("aZ3$kP9!qL2@xW7#") > 3.5);
+    }
+
+    #[test]
+    fn placeholder_evasions_are_not_placeholders() {
+        let r = "[REDACTED]";
+        // Marker plus real content is not a placeholder (audit finding 14).
+        assert!(!is_placeholder("[REDACTED]Hunter2Real", r));
+        assert!(!is_placeholder("[hash:sha256:0123456789abcdef]tail99", r));
+        assert!(is_placeholder("[hash:sha256:0123456789abcdef]", r));
+        assert!(is_placeholder(
+            "Bearer [REDACTED]".trim_start_matches("Bearer "),
+            r
+        ));
+        // Angle brackets, percent signs and `your_` only count for placeholder-looking text.
+        assert!(!is_placeholder("<Hunter2Real99>", r));
+        assert!(is_placeholder("<your token here>", r));
+        assert!(!is_placeholder("%Hunter2Real%", r));
+        assert!(is_placeholder("%API_TOKEN%", r));
+        assert!(!is_placeholder("your_Hunter2Real99", r));
+        assert!(is_placeholder("your_api_key_here", r));
+        assert!(!is_placeholder("{{Hunter2 Real!}}", r));
+        // Partial-mask output shapes are recognised so re-scans stay clean.
+        assert!(is_placeholder("a***@corp.io", r));
+        assert!(is_placeholder("A*******7", r));
+        assert!(!is_placeholder("ab***cdefgh", r));
+        // A custom replacement string is honoured.
+        assert!(is_placeholder("REMOVED-BY-QA", "REMOVED-BY-QA"));
+        assert!(!is_placeholder("REMOVED-BY-QA", r));
+    }
+
+    #[test]
+    fn email_exclusion_is_anchored_on_label_boundary() {
+        assert!(!email_reportable("qa@example.com"));
+        assert!(!email_reportable("qa@mail.example.com"));
+        assert!(!email_reportable("dev@service.test"));
+        assert!(email_reportable("victim@evil-example.com"));
+        assert!(email_reportable("victim@notexample.org"));
+        assert!(email_reportable("victim@contest"));
+    }
+
+    #[test]
+    fn reference_and_us_phone_helpers() {
+        assert!(looks_like_reference("$DB_PASSWORD"));
+        assert!(looks_like_reference("process.env.TOKEN"));
+        assert!(!looks_like_reference("$2b$12$abcdefghijklmnopqrstuv"));
+        assert!(!looks_like_reference("Hunter2!Real"));
+        assert!(us_phone_plausible("(415) 555-2671"));
+        assert!(!us_phone_plausible("123-456-7890"));
     }
 }

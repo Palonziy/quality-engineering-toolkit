@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { looksLikeLiteralSecret } from '../security/redaction.js';
 import { AllowedEnvironmentValues } from '../security/safety-guards.js';
+import {
+  describeUnsupportedJsonPath,
+  describeUnsupportedSelector,
+} from '../verifier/assertions.js';
+import { parseDecimal } from '../verifier/decimal.js';
+import { describeInvalidHeaderName, describeInvalidHeaderValue } from './header-rules.js';
 
 const EnvVarNameSchema = z
   .string()
@@ -16,6 +22,63 @@ const NonSecretStringSchema = z
   .refine((val) => !looksLikeLiteralSecret(val), {
     error:
       'Detected a literal secret/JWT/token pattern in config. Supply credentials via environment variables under auth.',
+  });
+
+/** Header name: RFC 9110 token, and not one of the framing headers raceguard owns. */
+const HeaderNameSchema = z
+  .string()
+  .min(1)
+  .superRefine((name, ctx) => {
+    const problem = describeInvalidHeaderName(name);
+    if (problem) {
+      ctx.addIssue({ code: 'custom', message: problem });
+    }
+  });
+
+const HeaderValueSchema = NonSecretStringSchema.superRefine((value, ctx) => {
+  const problem = describeInvalidHeaderValue(value);
+  if (problem) {
+    ctx.addIssue({ code: 'custom', message: problem });
+  }
+});
+
+const HeadersRecordSchema = z.record(HeaderNameSchema, HeaderValueSchema);
+
+/** JSON path limited to the subset the evaluator implements. */
+const JsonPathSchema = z
+  .string()
+  .min(1)
+  .superRefine((value, ctx) => {
+    const problem = describeUnsupportedJsonPath(value);
+    if (problem) {
+      ctx.addIssue({ code: 'custom', message: `Unsupported JSON path "${value}": ${problem}.` });
+    }
+  });
+
+/** `extract` selector: $status, $header.<name> or a supported JSON path (first match wins). */
+const ExtractSelectorSchema = z
+  .string()
+  .min(1)
+  .superRefine((value, ctx) => {
+    const problem = describeUnsupportedSelector(value);
+    if (problem) {
+      ctx.addIssue({ code: 'custom', message: `Unsupported selector "${value}": ${problem}.` });
+    }
+  });
+
+const ExtractMapSchema = z.record(EnvVarNameSchema, ExtractSelectorSchema);
+
+/** A number, or a numeric string when exact decimal precision is required. */
+const NumericLiteralSchema = z
+  .union([z.number(), z.string().min(1).max(80)])
+  .superRefine((v, ctx) => {
+    const parsed = parseDecimal(v);
+    if (!parsed.ok) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Expected a number or numeric string: ${parsed.reason}.`,
+      });
+    }
   });
 
 export const AllowedEnvironmentSchema = z.enum(AllowedEnvironmentValues);
@@ -39,11 +102,19 @@ const AuthSchema = z.discriminatedUnion('type', [
       in: z.enum(['header', 'query']),
       name: z.string().min(1),
     })
-    .strict(),
+    .strict()
+    .superRefine((a, ctx) => {
+      if (a.in === 'header') {
+        const problem = describeInvalidHeaderName(a.name);
+        if (problem) {
+          ctx.addIssue({ code: 'custom', path: ['name'], message: problem });
+        }
+      }
+    }),
   z
     .object({
       type: z.literal('customHeaders'),
-      headersEnv: z.record(z.string().min(1), EnvVarNameSchema),
+      headersEnv: z.record(HeaderNameSchema, EnvVarNameSchema),
     })
     .strict(),
   z
@@ -61,10 +132,10 @@ const AuthSchema = z.discriminatedUnion('type', [
       type: z.literal('login'),
       url: NonSecretStringSchema,
       method: HttpVerbSchema.optional(),
-      headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+      headers: HeadersRecordSchema.optional(),
       body: z.unknown().optional(),
-      tokenJsonPath: z.string().min(1).optional(),
-      headerName: z.string().min(1).optional(),
+      tokenJsonPath: JsonPathSchema.optional(),
+      headerName: HeaderNameSchema.optional(),
       tokenPrefix: z.string().optional(),
       captureCookies: z.boolean().optional(),
     })
@@ -94,13 +165,14 @@ const SafetyConfigSchema = z
       .min(1024)
       .max(20 * 1024 * 1024)
       .default(1048576),
+    nonProductionHosts: z.array(z.string().min(1).max(253)).max(20).optional(),
     tls: TlsConfigSchema.optional(),
   })
   .strict();
 
 export const AssertionRuleSchema = z
   .object({
-    path: z.string().min(1).optional(),
+    path: JsonPathSchema.optional(),
     header: z.string().min(1).optional(),
     equals: z.unknown().optional(),
     notEquals: z.unknown().optional(),
@@ -116,15 +188,15 @@ export const AssertionRuleSchema = z
     arrayLengthMax: z.number().int().min(0).optional(),
     containsItem: z
       .object({
-        path: z.string().min(1).optional(),
+        path: JsonPathSchema.optional(),
         equals: z.unknown().optional(),
-        fields: z.record(z.string().min(1), z.unknown()).optional(),
+        fields: z.record(JsonPathSchema, z.unknown()).optional(),
       })
       .strict()
       .optional(),
     everyItem: z
       .object({
-        path: z.string().min(1),
+        path: JsonPathSchema,
         equals: z.unknown(),
       })
       .strict()
@@ -168,7 +240,7 @@ const HttpRequestSpecShape = {
   path: NonSecretStringSchema,
   timeoutMs: z.number().int().min(50).max(60000).optional(),
   auth: z.string().min(1).optional(),
-  headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+  headers: HeadersRecordSchema.optional(),
   query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
   body: z.unknown().optional(),
   bodyFile: z.string().min(1).optional(),
@@ -187,7 +259,7 @@ const SetupStepSchema = z
     ...HttpRequestSpecShape,
     method: HttpVerbSchema.default('POST'),
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200, 201, 202]),
-    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+    extract: ExtractMapSchema.optional(),
   })
   .strict()
   .superRefine((s, ctx) => {
@@ -209,7 +281,7 @@ const StateCheckSchema = z
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
     settleDelayMs: z.number().int().min(0).max(30000).optional(),
     poll: PollSchema.optional(),
-    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+    extract: ExtractMapSchema.optional(),
     assertions: z.array(AssertionRuleSchema).default([]),
   })
   .strict();
@@ -239,18 +311,26 @@ const ConcurrentOperationSchema = z
         mode: z
           .enum(['none', 'same-key', 'unique-per-operation', 'same-key-different-payload'])
           .default('none'),
-        headerName: z.string().min(1).default('Idempotency-Key'),
+        headerName: HeaderNameSchema.default('Idempotency-Key'),
         bodyField: z.string().min(1).optional(),
         mutateField: z.string().min(1).optional(),
       })
       .strict()
       .optional(),
-    extract: z.record(EnvVarNameSchema, z.string().min(1)).optional(),
+    extract: ExtractMapSchema.optional(),
   })
   .strict()
   .superRefine((o, ctx) => {
     if (o.body !== undefined && o.bodyFile !== undefined) {
       ctx.addIssue({ code: 'custom', message: 'Specify either body or bodyFile, not both.' });
+    }
+    const overlap = o.expectedSuccessStatuses.filter((s) => o.expectedConflictStatuses.includes(s));
+    if (overlap.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['expectedConflictStatuses'],
+        message: `Status ${overlap.join(', ')} is listed in both expectedSuccessStatuses and expectedConflictStatuses; a response can only be classified one way.`,
+      });
     }
     if (o.idempotency?.mode === 'same-key-different-payload' && !o.idempotency.mutateField) {
       ctx.addIssue({
@@ -267,7 +347,7 @@ const ReconcileSchema = z
     expectedStatus: z.array(z.number().int().min(100).max(599)).min(1).default([200]),
     settleDelayMs: z.number().int().min(0).max(30000).optional(),
     poll: PollSchema.optional(),
-    effectCountPath: z.string().min(1).optional(),
+    effectCountPath: JsonPathSchema.optional(),
     expectSingleEffect: z.boolean().optional(),
   })
   .strict();
@@ -279,7 +359,7 @@ const CleanupOperationSchema = z
     path: NonSecretStringSchema,
     timeoutMs: z.number().int().min(50).max(60000).default(5000),
     auth: z.string().min(1).optional(),
-    headers: z.record(z.string().min(1), NonSecretStringSchema).optional(),
+    headers: HeadersRecordSchema.optional(),
     query: z.record(z.string().min(1), NonSecretStringSchema).optional(),
     expectedStatus: z
       .array(z.number().int().min(100).max(599))
@@ -298,6 +378,9 @@ const ConcurrencyControlBaseSchema = z
     interTrialDelayMs: z.number().int().min(0).max(30000).default(0),
     requestTimeoutMs: z.number().int().min(50).max(60000).default(5000),
     trialTimeoutMs: z.number().int().min(100).max(300000).default(30000),
+    // Deadline for every participant to be staged before the release. Defaults to
+    // min(5000, requestTimeoutMs) when omitted.
+    barrierTimeoutMs: z.number().int().min(50).max(60000).optional(),
   })
   .strict();
 
@@ -338,8 +421,8 @@ const InvariantRuleSchema = z.discriminatedUnion('type', [
       name: z.string().min(1),
       type: z.literal('numeric-minimum'),
       source: z.enum(['finalState', 'initialState']).optional(),
-      path: z.string().min(1),
-      minimum: z.number(),
+      path: JsonPathSchema,
+      minimum: NumericLiteralSchema,
     })
     .strict(),
   z
@@ -347,8 +430,8 @@ const InvariantRuleSchema = z.discriminatedUnion('type', [
       name: z.string().min(1),
       type: z.literal('numeric-maximum'),
       source: z.enum(['finalState', 'initialState']).optional(),
-      path: z.string().min(1),
-      maximum: z.number(),
+      path: JsonPathSchema,
+      maximum: NumericLiteralSchema,
     })
     .strict(),
   z
@@ -356,16 +439,16 @@ const InvariantRuleSchema = z.discriminatedUnion('type', [
       name: z.string().min(1),
       type: z.literal('numeric-equals'),
       source: z.enum(['finalState', 'initialState']).optional(),
-      path: z.string().min(1),
-      expected: z.number(),
+      path: JsonPathSchema,
+      expected: NumericLiteralSchema,
     })
     .strict(),
   z
     .object({
       name: z.string().min(1),
       type: z.literal('balance-conservation'),
-      path: z.string().min(1),
-      deltaPerAcceptedOperation: z.number(),
+      path: JsonPathSchema,
+      deltaPerAcceptedOperation: NumericLiteralSchema,
     })
     .strict(),
   z
@@ -374,14 +457,14 @@ const InvariantRuleSchema = z.discriminatedUnion('type', [
       type: z.literal('unique-values'),
       source: z.enum(['acceptedResponses', 'finalState']),
       extractKey: z.string().min(1).optional(),
-      path: z.string().min(1).optional(),
+      path: JsonPathSchema.optional(),
     })
     .strict(),
   z
     .object({
       name: z.string().min(1),
       type: z.literal('no-duplicate-logical-effect'),
-      path: z.string().min(1).optional(),
+      path: JsonPathSchema.optional(),
       maximumEffects: z.number().int().min(1).optional(),
     })
     .strict(),
@@ -389,7 +472,7 @@ const InvariantRuleSchema = z.discriminatedUnion('type', [
     .object({
       name: z.string().min(1),
       type: z.literal('state-transition'),
-      path: z.string().min(1),
+      path: JsonPathSchema,
       allowedFrom: z.array(z.unknown()).optional(),
       allowedTo: z.array(z.unknown()).min(1),
     })
@@ -433,7 +516,93 @@ const ScenarioSchema = z
     invariants: z.array(InvariantRuleSchema).min(1, 'At least one invariant must be configured.'),
     cleanup: CleanupOperationSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((scenario, ctx) => {
+    // Cross-checks: an invariant that references state the scenario never fetches can only
+    // ever be inconclusive (or pass vacuously), so it is refused when the policy is loaded.
+    const hasInitial = scenario.initialState !== undefined;
+    const hasFinal = scenario.finalState !== undefined;
+    const operationExtract = scenario.operation.extract ?? {};
+    const seenNames = new Set<string>();
+    scenario.invariants.forEach((inv, index) => {
+      const fail = (message: string): void => {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['invariants', index],
+          message: `Invariant "${inv.name}" (${inv.type}) ${message}`,
+        });
+      };
+      if (seenNames.has(inv.name)) {
+        fail('duplicates the name of another invariant; names must be unique.');
+      }
+      seenNames.add(inv.name);
+      const needsState = (source: 'finalState' | 'initialState'): void => {
+        if (source === 'finalState' && !hasFinal) {
+          fail('reads scenario.finalState, which is not configured.');
+        }
+        if (source === 'initialState' && !hasInitial) {
+          fail('reads scenario.initialState, which is not configured.');
+        }
+      };
+      switch (inv.type) {
+        case 'numeric-minimum':
+        case 'numeric-maximum':
+        case 'numeric-equals':
+        case 'json-assertion':
+          needsState(inv.source ?? 'finalState');
+          break;
+        case 'balance-conservation':
+          needsState('initialState');
+          needsState('finalState');
+          break;
+        case 'state-transition':
+          needsState('finalState');
+          if (inv.allowedFrom !== undefined) {
+            needsState('initialState');
+          }
+          break;
+        case 'no-duplicate-logical-effect':
+          if (inv.path !== undefined) {
+            needsState('finalState');
+          }
+          break;
+        case 'unique-values':
+          if (inv.source === 'finalState') {
+            needsState('finalState');
+            if (inv.path === undefined) {
+              fail('requires "path" when source is finalState.');
+            }
+          } else if (!Object.hasOwn(operationExtract, inv.extractKey ?? 'id')) {
+            fail(
+              `compares the extracted value "${inv.extractKey ?? 'id'}", but scenario.operation.extract does not define it.`,
+            );
+          }
+          break;
+        case 'idempotency-consistency':
+          if (!scenario.operation.idempotency || scenario.operation.idempotency.mode === 'none') {
+            fail('requires scenario.operation.idempotency with a mode other than "none".');
+          }
+          if (!Object.hasOwn(operationExtract, inv.extractKey ?? 'resultId')) {
+            fail(
+              `compares the extracted value "${inv.extractKey ?? 'resultId'}", but scenario.operation.extract does not define it.`,
+            );
+          }
+          break;
+        default:
+          break;
+      }
+    });
+    if (
+      scenario.reconcile?.expectSingleEffect &&
+      scenario.reconcile.effectCountPath === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reconcile', 'effectCountPath'],
+        message: 'reconcile.expectSingleEffect requires reconcile.effectCountPath.',
+      });
+    }
+  });
 
 const QualityGateSchema = z
   .object({
@@ -475,4 +644,16 @@ export const RawRacePolicySchema = z
     scenario: ScenarioSchema,
     qualityGate: QualityGateSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((policy, ctx) => {
+    const mode = policy.scenario.concurrency.releaseMode;
+    if (policy.safety.followRedirects !== 'never' && mode !== 'barrier') {
+      // The raw-socket (last-byte) and single-connection HTTP/2 release paths never follow
+      // redirects; accepting the option there would silently behave differently per mode.
+      ctx.addIssue({
+        code: 'custom',
+        path: ['safety', 'followRedirects'],
+        message: `followRedirects "${policy.safety.followRedirects}" is only supported with releaseMode "barrier" (got "${mode}"); set followRedirects: never.`,
+      });
+    }
+  });

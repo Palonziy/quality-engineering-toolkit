@@ -465,6 +465,8 @@ pub fn sanitize_artifacts(
             total_redactions: 0,
             note: Some(skipped.reason.clone()),
             changes: Vec::new(),
+            verified_clean: false,
+            residual_findings: Vec::new(),
         });
     }
 
@@ -482,6 +484,8 @@ pub fn sanitize_artifacts(
                     total_redactions: 0,
                     note: Some(format!("Failed to read source artifact: {e}")),
                     changes: Vec::new(),
+                    verified_clean: false,
+                    residual_findings: Vec::new(),
                 });
                 outcomes.push(scan_out);
                 continue;
@@ -503,6 +507,8 @@ pub fn sanitize_artifacts(
                         total_redactions: 0,
                         note: Some(BINARY_UNINSPECTED_REASON.to_string()),
                         changes: Vec::new(),
+                        verified_clean: false,
+                        residual_findings: Vec::new(),
                     },
                     UninspectedMediaMode::CopyUninspected | UninspectedMediaMode::Fail => {
                         if !dry_run {
@@ -516,6 +522,8 @@ pub fn sanitize_artifacts(
                             total_redactions: 0,
                             note: Some(BINARY_UNINSPECTED_REASON.to_string()),
                             changes: Vec::new(),
+                            verified_clean: false,
+                            residual_findings: Vec::new(),
                         }
                     }
                 }
@@ -532,9 +540,11 @@ pub fn sanitize_artifacts(
                         "Unsupported or corrupted artifact cannot be safely sanitized".to_string(),
                     ),
                     changes: Vec::new(),
+                    verified_clean: false,
+                    residual_findings: Vec::new(),
                 }
             }
-            ArtifactFormat::PlaywrightTraceZip => {
+            ArtifactFormat::PlaywrightTraceZip | ArtifactFormat::ZipArchive => {
                 match sanitize_playwright_zip(
                     &entry.relative_path,
                     &raw_bytes,
@@ -582,6 +592,8 @@ pub fn sanitize_artifacts(
                             total_redactions,
                             note,
                             changes: zip_out.entries,
+                            verified_clean: !dry_run,
+                            residual_findings: Vec::new(),
                         }
                     }
                     Err(e) => {
@@ -594,11 +606,16 @@ pub fn sanitize_artifacts(
                             total_redactions: 0,
                             note: Some(e.to_string()),
                             changes: Vec::new(),
+                            verified_clean: false,
+                            residual_findings: Vec::new(),
                         }
                     }
                 }
             }
-            ArtifactFormat::Har | ArtifactFormat::NewmanReport | ArtifactFormat::AllureResult => {
+            ArtifactFormat::Har
+            | ArtifactFormat::NewmanReport
+            | ArtifactFormat::AllureResult
+            | ArtifactFormat::Json => {
                 let prefix = scan_out.format.as_str();
                 match sanitize_json_bytes(
                     &raw_bytes,
@@ -627,6 +644,8 @@ pub fn sanitize_artifacts(
                             total_redactions,
                             note: None,
                             changes: entries,
+                            verified_clean: !dry_run,
+                            residual_findings: Vec::new(),
                         }
                     }
                     Err(e) => {
@@ -639,6 +658,8 @@ pub fn sanitize_artifacts(
                             total_redactions: 0,
                             note: Some(e.to_string()),
                             changes: Vec::new(),
+                            verified_clean: false,
+                            residual_findings: Vec::new(),
                         }
                     }
                 }
@@ -671,6 +692,8 @@ pub fn sanitize_artifacts(
                             total_redactions,
                             note: None,
                             changes: entries,
+                            verified_clean: !dry_run,
+                            residual_findings: Vec::new(),
                         }
                     }
                     Err(e) => {
@@ -683,6 +706,8 @@ pub fn sanitize_artifacts(
                             total_redactions: 0,
                             note: Some(e.to_string()),
                             changes: Vec::new(),
+                            verified_clean: false,
+                            residual_findings: Vec::new(),
                         }
                     }
                 }
@@ -717,6 +742,8 @@ pub fn sanitize_artifacts(
                     total_redactions,
                     note: None,
                     changes: entries,
+                    verified_clean: !dry_run,
+                    residual_findings: Vec::new(),
                 }
             }
         };
@@ -754,6 +781,7 @@ pub fn sanitize_artifacts(
         uninspected_files,
         failed_files,
         entries: artifact_records,
+        warnings: Vec::new(),
     };
 
     if !dry_run && policy.config.redaction.emit_manifest {

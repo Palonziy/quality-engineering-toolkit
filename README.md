@@ -67,7 +67,11 @@ See the [Test Artifact Privacy Guard README](tools/test-artifact-privacy-guard/R
 ```text
 quality-engineering-toolkit/
 ├── .github/
-│   └── workflows/               # Ecosystem synchronization workflows
+│   ├── workflows/               # Toolkit CI (ci.yml) and per-product sync workflows
+│   ├── ISSUE_TEMPLATE/          # Bug report and feature request forms
+│   ├── CODEOWNERS
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── dependabot.yml           # Dependency updates for every tool, action, and workflow
 ├── docs/
 │   ├── architecture/            # Ecosystem, sync, and product architecture documents
 │   └── engineering-standards/   # Shared engineering, security, and testing standards
@@ -78,6 +82,10 @@ quality-engineering-toolkit/
 │   ├── api-consistency-probe/       # Standalone product package
 │   ├── api-concurrency-invariant-tester/ # Standalone product package
 │   └── test-artifact-privacy-guard/ # Standalone product package (Rust)
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── LICENSE
 └── README.md
 ```
 
@@ -92,7 +100,7 @@ quality-engineering-toolkit/
 
 ## Synchronization Model
 
-`quality-engineering-toolkit` is the **Single Source of Truth**. Standalone product repositories (such as `playwright-flake-analyzer` and `test-artifact-privacy-guard`) are downstream distribution mirrors generated from `tools/<product>/` via `git subtree split` with fast-forward-only pushes—never force-pushed and never silently bidirectional. External contributions target this repository (or are cherry-picked back here if opened downstream).
+`quality-engineering-toolkit` is the **Single Source of Truth**. Standalone product repositories (such as `playwright-flake-analyzer` and `test-artifact-privacy-guard`) are downstream distribution mirrors generated from `tools/<product>/` via `git subtree split` with fast-forward-only pushes—never force-pushed and never silently bidirectional. Synchronization is a manually dispatched workflow per product and publishes the `main` branch only; release tags are created in the standalone repository after the sync (see [Ecosystem & Synchronization Architecture](docs/architecture/ecosystem-architecture.md)). External contributions target this repository (or are cherry-picked back here if opened downstream).
 
 ## License
 

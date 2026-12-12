@@ -64,14 +64,24 @@ export class RequestBudget {
     this.maxTotalRequests = maxTotalRequests;
   }
 
-  consume(count = 1): void {
-    if (this.used + count > this.maxTotalRequests) {
+  /**
+   * Counts requests against the budget. With `force` the request is counted but never
+   * refused: cleanup must still run when the budget is exhausted, and it must be visible in
+   * the reported request total.
+   */
+  consume(count = 1, force = false): void {
+    if (!force && this.used + count > this.maxTotalRequests) {
       throw new RaceGuardError(
         `Request budget exceeded: ${String(this.used + count)} > safety.maxTotalRequests (${String(this.maxTotalRequests)})`,
         EXIT_CODES.INPUT_ERROR,
       );
     }
     this.used += count;
+  }
+
+  /** Returns requests that were reserved but never sent (release barrier did not form). */
+  refund(count: number): void {
+    this.used = Math.max(0, this.used - Math.max(0, count));
   }
 
   getUsed(): number {

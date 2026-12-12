@@ -53,7 +53,9 @@ impl Default for ScanLimitsConfig {
             max_archive_depth: 1,
             follow_symlinks: false,
             parallelism: 4,
-            respect_ignore_files: true,
+            // Ignore files are opt-in: an attacker-controlled `.ignore` must never hide
+            // artifacts from a privacy gate by default.
+            respect_ignore_files: false,
         }
     }
 }
@@ -213,18 +215,27 @@ pub struct ExclusionConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct GovernancePolicyConfig {
     pub fail_on: Vec<Severity>,
+    /// Fail when an artifact could not be read, parsed, or safely opened (default: true).
     pub fail_on_parse_error: bool,
+    /// Strict coverage: fail on uninspected or partially inspected artifacts, unfollowed
+    /// symlinks, and files hidden by ignore rules (default: false).
     pub fail_on_uninspected_media: bool,
     pub allow_critical_suppression: bool,
+    /// Fail when a file was skipped because it exceeds `scan.max_file_mb` (default: true).
+    pub fail_on_skipped: bool,
+    /// Fail when the scan roots contain no artifacts at all (default: true).
+    pub fail_on_no_artifacts: bool,
 }
 
 impl Default for GovernancePolicyConfig {
     fn default() -> Self {
         Self {
             fail_on: vec![Severity::Critical, Severity::High],
-            fail_on_parse_error: false,
+            fail_on_parse_error: true,
             fail_on_uninspected_media: false,
             allow_critical_suppression: false,
+            fail_on_skipped: true,
+            fail_on_no_artifacts: true,
         }
     }
 }
@@ -264,6 +275,16 @@ pub enum UninspectedMediaMode {
     Fail,
 }
 
+/// What to do with a sanitized output whose re-scan still reports findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidualMode {
+    /// Do not write the output at all (default).
+    Withhold,
+    /// Write the output under `<output>/_quarantine/` for manual review.
+    Quarantine,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedactionPolicyConfig {
@@ -273,6 +294,7 @@ pub struct RedactionPolicyConfig {
     pub hash_salt_env: Option<String>,
     pub uninspected_media: UninspectedMediaMode,
     pub emit_manifest: bool,
+    pub on_residual: ResidualMode,
 }
 
 impl Default for RedactionPolicyConfig {
@@ -284,6 +306,7 @@ impl Default for RedactionPolicyConfig {
             hash_salt_env: None,
             uninspected_media: UninspectedMediaMode::CopyUninspected,
             emit_manifest: true,
+            on_residual: ResidualMode::Withhold,
         }
     }
 }

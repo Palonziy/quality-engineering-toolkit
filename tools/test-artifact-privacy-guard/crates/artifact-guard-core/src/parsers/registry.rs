@@ -136,6 +136,40 @@ pub fn parse_artifact(
             allure::parse_allure(&String::from_utf8_lossy(bytes), abs_path, record_type)
         }
         ArtifactFormat::JunitXml => junit_xml::parse_junit_xml(bytes, label_path),
+        ArtifactFormat::Json => {
+            let val: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|e| GuardError::InputParse {
+                    path: label.clone(),
+                    detail: format!("Invalid JSON artifact: {e}"),
+                })?;
+            let mut segments = Vec::new();
+            super::json_walk::collect_json_segments(
+                &val,
+                "$",
+                None,
+                0,
+                &|| crate::model::ArtifactLocation::TextSpan {
+                    line: 1,
+                    column: 1,
+                    context_key: None,
+                },
+                &mut segments,
+            );
+            Ok(ParsedArtifact {
+                format: ArtifactFormat::Json,
+                status: crate::model::FileCoverageStatus::Inspected,
+                segments,
+                warnings: Vec::new(),
+                discovered_attachments: Vec::new(),
+                uninspected_reason: None,
+            })
+        }
+        ArtifactFormat::ZipArchive => {
+            let mut parsed =
+                playwright_trace::parse_playwright_trace(bytes, &label, limits, max_decoded)?;
+            parsed.format = ArtifactFormat::ZipArchive;
+            Ok(parsed)
+        }
         ArtifactFormat::TextLog => Ok(text_log::parse_text(bytes)),
         ArtifactFormat::BinaryMedia => Ok(ParsedArtifact::uninspected(
             ArtifactFormat::BinaryMedia,

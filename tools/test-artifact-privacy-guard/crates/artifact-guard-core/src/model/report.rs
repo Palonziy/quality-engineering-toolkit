@@ -43,6 +43,19 @@ pub struct CoverageSummary {
     pub error_files: usize,
     pub uninspected_details: Vec<UninspectedArtifact>,
     pub warnings: Vec<CoverageWarning>,
+    /// Files skipped because they exceed `scan.max_file_mb` (subset of `skipped_files`).
+    #[serde(default)]
+    pub oversize_files: usize,
+    /// Files hidden by `.gitignore` / `.ignore` / `.artifactguardignore` rules when
+    /// `scan.respect_ignore_files` is enabled (subset of `skipped_files`).
+    #[serde(default)]
+    pub ignored_files: usize,
+    /// Files excluded by `exclusions.paths` (subset of `skipped_files`).
+    #[serde(default)]
+    pub excluded_files: usize,
+    /// Symbolic links that were not followed (subset of `skipped_files`).
+    #[serde(default)]
+    pub symlink_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

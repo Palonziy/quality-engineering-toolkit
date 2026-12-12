@@ -77,6 +77,10 @@ pub enum ArtifactFormat {
     TextLog,
     BinaryMedia,
     Unknown,
+    /// Generic JSON document inspected with the key-aware JSON walker.
+    Json,
+    /// Generic ZIP archive (only inspected when `formats.generic_archives` is enabled).
+    ZipArchive,
 }
 
 impl ArtifactFormat {
@@ -91,6 +95,8 @@ impl ArtifactFormat {
             Self::TextLog => "text_log",
             Self::BinaryMedia => "binary_media",
             Self::Unknown => "unknown",
+            Self::Json => "json",
+            Self::ZipArchive => "zip_archive",
         }
     }
 }
@@ -143,6 +149,10 @@ pub enum ArtifactLocation {
         line: usize,
         column: usize,
         context_key: Option<String>,
+    },
+    /// Location inside a JSON document that is not covered by a more specific variant.
+    JsonDocument {
+        section: String,
     },
 }
 
@@ -231,6 +241,7 @@ impl ArtifactLocation {
                 Some(k) => format!("line {line}:{column} (key={k})"),
                 None => format!("line {line}:{column}"),
             },
+            Self::JsonDocument { section } => format!("JSON {section}"),
         }
     }
 }

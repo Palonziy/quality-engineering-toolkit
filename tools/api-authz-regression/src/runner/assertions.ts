@@ -1,56 +1,32 @@
 import util from 'node:util';
-import type { ExecutedTestResult, FailureType, ResolvedTestCase } from '../domain/types.js';
-import { mapCategoryToOwasp, mapFailureTypeForUnexpectedAccess } from '../matrix/classifier.js';
 import { buildSafeReproductionHint } from '../auth/auth-provider.js';
+import type {
+  ExecutedTestResult,
+  FailureType,
+  RedirectHop,
+  ResolvedTestCase,
+} from '../domain/types.js';
+import { mapCategoryToOwasp, mapFailureTypeForUnexpectedAccess } from '../matrix/classifier.js';
 import { formatSafeErrorSummary } from '../security/redaction.js';
+import { getJsonPathValues } from './json-path.js';
+
+export { getJsonPathValues } from './json-path.js';
 
 export interface HttpResponseCapture {
+  /** Status of the final response (after any followed redirect). */
   status: number;
   contentType: string | null;
   bodyText: string;
   truncated: boolean;
   latencyMs: number;
-}
-
-export function getJsonPathValues(
-  root: unknown,
-  rawPath: string,
-): { found: boolean; values: unknown[] } {
-  const cleaned = rawPath.trim().replace(/^\$\.?/, '');
-  if (!cleaned) {
-    return { found: true, values: [root] };
-  }
-  const segments = cleaned.split('.').filter(Boolean);
-  let currentValues: unknown[] = [root];
-
-  for (const seg of segments) {
-    const nextValues: unknown[] = [];
-    const isArrayIndex = /^\d+$/.test(seg);
-    for (const item of currentValues) {
-      if (Array.isArray(item)) {
-        if (isArrayIndex) {
-          const idx = Number(seg);
-          if (idx >= 0 && idx < item.length) {
-            nextValues.push(item[idx]);
-          }
-        } else {
-          for (const el of item) {
-            if (el && typeof el === 'object' && seg in (el as Record<string, unknown>)) {
-              nextValues.push((el as Record<string, unknown>)[seg]);
-            }
-          }
-        }
-      } else if (item && typeof item === 'object' && seg in (item as Record<string, unknown>)) {
-        nextValues.push((item as Record<string, unknown>)[seg]);
-      }
-    }
-    if (nextValues.length === 0) {
-      return { found: false, values: [] };
-    }
-    currentValues = nextValues;
-  }
-
-  return { found: true, values: currentValues };
+  /** Status of the first response; equals `status` when no redirect was followed. */
+  initialStatus?: number;
+  /** Redirect hops that were followed. */
+  redirectChain?: RedirectHop[];
+  /** True when a followed redirect pointed at a login / SSO style location. */
+  redirectedToLogin?: boolean;
+  /** True when the request was retried after re-authentication. */
+  reauthenticated?: boolean;
 }
 
 function looksLikeHtmlDocument(contentType: string | null, bodyText: string): boolean {
@@ -61,12 +37,23 @@ function looksLikeHtmlDocument(contentType: string | null, bodyText: string): bo
   return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
 }
 
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 export function evaluateResponseAssertions(
   tc: ResolvedTestCase,
   capture: HttpResponseCapture,
   redact: boolean,
   secretValues: string[],
 ): ExecutedTestResult {
+  const chain = capture.redirectChain ?? [];
+  const followedRedirect = chain.length > 0;
+  const initialStatus = capture.initialStatus ?? capture.status;
+  const chainText = followedRedirect
+    ? `${chain.map((h) => `${String(h.status)} -> ${h.location}`).join(', ')} (final status ${String(capture.status)})`
+    : '';
+
   const baseResult: Omit<
     ExecutedTestResult,
     'verdict' | 'failureType' | 'owaspCategory' | 'reason'
@@ -89,9 +76,25 @@ export function evaluateResponseAssertions(
     latencyMs: capture.latencyMs,
     reproductionHint: buildSafeReproductionHint(tc),
     responseTruncated: capture.truncated,
+    initialStatus,
+    ...(followedRedirect ? { redirectChain: chain } : {}),
+    ...(capture.reauthenticated ? { reauthenticated: true } : {}),
   };
 
-  if (capture.status === 429) {
+  const failWith = (failureType: FailureType, reason: string): ExecutedTestResult => ({
+    ...baseResult,
+    verdict: 'fail',
+    failureType,
+    owaspCategory: mapCategoryToOwasp(tc.inferredCategory, failureType, tc.expectedDecision),
+    reason,
+  });
+
+  const bodySnippet = (): string =>
+    capture.bodyText
+      ? ` Body snippet: "${formatSafeErrorSummary(capture.bodyText, redact, secretValues, 120)}"`
+      : '';
+
+  if (capture.status === 429 || initialStatus === 429) {
     return {
       ...baseResult,
       verdict: 'error',
@@ -101,36 +104,60 @@ export function evaluateResponseAssertions(
     };
   }
 
+  const expectedText = `Expected HTTP [${tc.expectedStatus.join(', ')}] (${tc.expectedDecision})`;
   const statusMatched = tc.expectedStatus.includes(capture.status);
+  const landingLooksLikeLogin =
+    followedRedirect &&
+    (capture.redirectedToLogin === true ||
+      looksLikeHtmlDocument(capture.contentType, capture.bodyText));
+
+  // A followed redirect is classified as a redirect: the final hop's status alone never turns
+  // a bounce to a login page into "access granted".
+  if (followedRedirect && tc.expectedDecision === 'allow' && landingLooksLikeLogin) {
+    return failWith(
+      'FAIL_UNEXPECTED_DENY',
+      `${expectedText}, but the request was redirected to a login-like location: ${chainText}. The landing response is not treated as granted access.`,
+    );
+  }
+
   if (!statusMatched) {
+    if (followedRedirect && tc.expectedDecision === 'deny') {
+      if (isSuccessStatus(capture.status) && !landingLooksLikeLogin) {
+        return failWith(
+          mapFailureTypeForUnexpectedAccess(tc.inferredCategory, 'deny'),
+          `${expectedText}, but a followed redirect ended in access: ${chainText}.${bodySnippet()}`,
+        );
+      }
+      return failWith(
+        'FAIL_UNEXPECTED_STATUS',
+        `${expectedText}, received redirect ${chainText}. A redirect is not one of the expected denial statuses; no resource access was observed. Add ${String(initialStatus)} to expectedStatus if this API denies by redirecting.`,
+      );
+    }
+
     let failureType: FailureType;
     if (capture.status >= 500) {
       failureType = 'FAIL_UNEXPECTED_STATUS';
-    } else if (tc.expectedDecision === 'allow' && capture.status === 401) {
-      failureType = 'FAIL_AUTHN';
-    } else if (tc.expectedDecision === 'deny' && capture.status === 401) {
-      failureType = 'FAIL_UNEXPECTED_STATUS';
-    } else if (tc.expectedDecision === 'deny' && capture.status >= 200 && capture.status < 400) {
+    } else if (tc.expectedDecision === 'allow') {
+      if (capture.status === 401) failureType = 'FAIL_AUTHN';
+      else if (capture.status === 403 || capture.status === 404) {
+        failureType = 'FAIL_UNEXPECTED_DENY';
+      } else failureType = 'FAIL_UNEXPECTED_STATUS';
+    } else if (isSuccessStatus(capture.status)) {
+      // Only an actual 2xx answer to a request that must be denied is an authorization breach.
       failureType = mapFailureTypeForUnexpectedAccess(tc.inferredCategory, 'deny');
-    } else if (
-      tc.expectedDecision === 'allow' &&
-      (capture.status === 403 || capture.status === 404)
-    ) {
-      failureType = 'FAIL_UNEXPECTED_DENY';
     } else {
-      failureType = mapFailureTypeForUnexpectedAccess(tc.inferredCategory, tc.expectedDecision);
+      failureType = 'FAIL_UNEXPECTED_STATUS';
     }
 
-    const snippet = capture.bodyText
-      ? ` Body snippet: "${formatSafeErrorSummary(capture.bodyText, redact, secretValues, 120)}"`
-      : '';
-    return {
-      ...baseResult,
-      verdict: 'fail',
+    const redirectNote = followedRedirect ? ` Redirect chain: ${chainText}.` : '';
+    const noAccessNote =
+      failureType === 'FAIL_UNEXPECTED_STATUS' && tc.expectedDecision === 'deny'
+        ? ' No resource access was observed; this is a status mismatch, not an authorization breach.'
+        : '';
+    return failWith(
       failureType,
-      owaspCategory: mapCategoryToOwasp(tc.inferredCategory, failureType),
-      reason: `Expected HTTP [${tc.expectedStatus.join(', ')}] (${tc.expectedDecision}), received ${String(capture.status)}.${snippet}`,
-    };
+      `${expectedText}, received ${String(capture.status)}.${noAccessNote}${redirectNote}${bodySnippet()}`,
+    );
   }
 
   // Soft-200 HTML guard for JSON/API expectations
@@ -153,13 +180,10 @@ export function evaluateResponseAssertions(
   if (tc.assertions.contentType) {
     const actualCt = (capture.contentType ?? '').toLowerCase();
     if (!actualCt.includes(tc.assertions.contentType.toLowerCase())) {
-      return {
-        ...baseResult,
-        verdict: 'fail',
-        failureType: 'FAIL_ASSERTION',
-        owaspCategory: null,
-        reason: `Expected Content-Type containing "${tc.assertions.contentType}", received "${capture.contentType ?? 'none'}".`,
-      };
+      return failWith(
+        'FAIL_ASSERTION',
+        `Expected Content-Type containing "${tc.assertions.contentType}", received "${capture.contentType ?? 'none'}".`,
+      );
     }
   }
 
@@ -168,6 +192,12 @@ export function evaluateResponseAssertions(
     (tc.assertions.jsonEquals && tc.assertions.jsonEquals.length > 0);
 
   if (hasJsonAssertions) {
+    if (capture.truncated) {
+      return failWith(
+        'FAIL_ASSERTION',
+        'Response body was truncated at safety.maxResponseBytes, so the configured JSON assertions could not be evaluated. Raise safety.maxResponseBytes or narrow the request.',
+      );
+    }
     const trimmedBody = capture.bodyText.trim();
     const expectsJsonExplicitly = Boolean(
       tc.assertions.contentType?.toLowerCase().includes('json'),
@@ -186,26 +216,19 @@ export function evaluateResponseAssertions(
 
     if (!hasValidJson) {
       if (tc.expectedDecision === 'allow' || expectsJsonExplicitly) {
-        return {
-          ...baseResult,
-          verdict: 'fail',
-          failureType: 'FAIL_ASSERTION',
-          owaspCategory: null,
-          reason:
-            'Configured JSON response assertions could not run because response body was not valid JSON.',
-        };
+        return failWith(
+          'FAIL_ASSERTION',
+          'Configured JSON response assertions could not run because response body was not valid JSON.',
+        );
       }
     } else {
       for (const forbiddenPath of tc.assertions.forbiddenResponseFields ?? []) {
         const lookup = getJsonPathValues(parsedJson, forbiddenPath);
         if (lookup.found) {
-          return {
-            ...baseResult,
-            verdict: 'fail',
-            failureType: 'FAIL_FORBIDDEN_FIELD',
-            owaspCategory: 'API3:2023',
-            reason: `Response exposed forbidden property "${forbiddenPath}" (potential excessive data exposure / BOPLA).`,
-          };
+          return failWith(
+            'FAIL_FORBIDDEN_FIELD',
+            `Response exposed forbidden property "${forbiddenPath}" (potential excessive data exposure / BOPLA).`,
+          );
         }
       }
 
@@ -227,11 +250,13 @@ export function evaluateResponseAssertions(
     }
   }
 
+  const redirectNote = followedRedirect ? ` Followed redirect: ${chainText}.` : '';
+  const reauthNote = capture.reauthenticated ? ' (after one re-authentication)' : '';
   return {
     ...baseResult,
     verdict: 'pass',
     failureType: null,
     owaspCategory: null,
-    reason: `Matched expected ${tc.expectedDecision} status ${String(capture.status)}.`,
+    reason: `Matched expected ${tc.expectedDecision} status ${String(capture.status)}${reauthNote}.${redirectNote}`,
   };
 }

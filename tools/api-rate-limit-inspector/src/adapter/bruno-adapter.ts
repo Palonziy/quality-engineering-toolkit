@@ -1,9 +1,10 @@
-import { formatSafeErrorSummary, sanitizeDisplayText } from '../domain/redaction.js';
+import { formatSafeErrorSummary, sanitizeLabel } from '../domain/redaction.js';
 import type {
   NormalizedExecution,
   NormalizedExecutionReport,
   TimingPrecision,
 } from '../domain/types.js';
+import { checkRecognisedEntries, createEntryWarningCollector } from './adapter-diagnostics.js';
 import { BrunoResultEntrySchema, validateBrunoJsonReport } from './bruno-schema.js';
 import {
   buildEndpointKey,
@@ -38,9 +39,15 @@ export function adaptBrunoJsonReport(
   const warnings: string[] = [];
   const executions: NormalizedExecution[] = [];
 
+  const entryWarnings = createEntryWarningCollector();
   let incompleteRecordCount = 0;
+  let unrecognisedCount = 0;
+  let skippedCount = 0;
+  let totalEntries = 0;
   let totalDurationMs = 0;
   let hasDurationSummary = false;
+  let runtimeSumMs = 0;
+  let hasRuntime = false;
 
   for (let blockIdx = 0; blockIdx < blocks.length; blockIdx += 1) {
     const block = blocks[blockIdx];
@@ -57,54 +64,101 @@ export function adaptBrunoJsonReport(
     }
 
     for (let i = 0; i < block.results.length; i += 1) {
+      totalEntries += 1;
       const parsedEntry = BrunoResultEntrySchema.safeParse(block.results[i]);
       if (!parsedEntry.success) {
         incompleteRecordCount += 1;
-        warnings.push(
+        unrecognisedCount += 1;
+        entryWarnings.add(
           `Bruno result entry [${String(blockIdx)}][${String(i)}] had invalid structure and was skipped (${parsedEntry.error.issues[0]?.message ?? 'schema mismatch'}).`,
         );
         continue;
       }
 
       const entry = parsedEntry.data;
-      const rawUrl = entry.url ?? entry.request?.url;
-      const parsedUrl = normalizeUrlInput(rawUrl);
-      const method = normalizeMethod(entry.method ?? entry.request?.method);
+      const rawStatus = entry.response?.status ?? entry.status ?? null;
+      const statusKeyword = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+      if (statusKeyword === 'skipped') {
+        // The request was never sent: it is neither a response nor a failure.
+        skippedCount += 1;
+        continue;
+      }
 
-      const pathname = typeof entry.pathname === 'string' ? entry.pathname : '';
-      const pathParts = pathname
+      const rawUrl = entry.request?.url ?? entry.url;
+      const parsedUrl = normalizeUrlInput(rawUrl, { redact });
+      const method = normalizeMethod(entry.request?.method ?? entry.method);
+
+      // Location of the request file inside the collection: the documented shape carries it in
+      // "test.filename" / "suitename"; "pathname" / "path" are accepted as alternatives.
+      const rawLocation =
+        [entry.pathname, entry.path, entry.test?.filename, entry.suitename, entry.filename].find(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0,
+        ) ?? '';
+      const pathParts = rawLocation
         .split(/[\\/]/)
-        .map((s) => sanitizeDisplayText(s))
-        .filter(Boolean);
+        .map((s) => sanitizeLabel(s, redact))
+        .filter((s) => s.length > 0 && s !== '.' && s !== '..');
 
       const folderPath = pathParts.length > 1 ? pathParts.slice(0, -1) : [];
       const folderLabel = folderPath.length > 0 ? folderPath.join(' > ') : '<collection-root>';
-      const fallbackName = pathParts[pathParts.length - 1] ?? entry.filename;
+      const fallbackName = pathParts[pathParts.length - 1]?.replace(/\.bru$/i, '');
       const requestName =
         typeof entry.name === 'string' && entry.name.trim()
-          ? sanitizeDisplayText(entry.name)
+          ? sanitizeLabel(entry.name, redact)
           : fallbackName
-            ? sanitizeDisplayText(fallbackName)
+            ? fallbackName
             : '<unnamed request>';
 
-      const rawStatus = entry.status ?? entry.response?.status ?? null;
+      const numericStatus =
+        typeof rawStatus === 'number'
+          ? rawStatus
+          : /^\d{3}$/.test(statusKeyword)
+            ? Number(statusKeyword)
+            : null;
       const statusCode =
-        typeof rawStatus === 'number' && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null;
-      const rawStatusText = entry.statusText ?? entry.response?.statusText;
+        numericStatus !== null &&
+        Number.isInteger(numericStatus) &&
+        numericStatus >= 100 &&
+        numericStatus <= 599
+          ? numericStatus
+          : null;
+      const rawStatusText = entry.response?.statusText ?? entry.statusText;
       const statusText =
         typeof rawStatusText === 'string' && rawStatusText.trim()
-          ? sanitizeDisplayText(rawStatusText)
+          ? sanitizeLabel(rawStatusText, redact)
           : undefined;
 
-      const rawTime = entry.responseTime ?? entry.response?.responseTime;
+      if (
+        typeof entry.runtime === 'number' &&
+        Number.isFinite(entry.runtime) &&
+        entry.runtime >= 0
+      ) {
+        runtimeSumMs += entry.runtime * 1000;
+        hasRuntime = true;
+      }
+
+      const rawTime = entry.response?.responseTime ?? entry.responseTime;
       const responseTimeMs =
         typeof rawTime === 'number' && Number.isFinite(rawTime) && rawTime >= 0
           ? Math.round(rawTime * 100) / 100
           : null;
 
       const transportError =
-        extractBrunoErrorText(entry.runtimeError ?? entry.error, redact) ??
-        (statusCode === null && rawStatus === 0 ? 'HTTP status 0 (transport failure)' : undefined);
+        statusCode !== null
+          ? undefined
+          : (extractBrunoErrorText(entry.runtimeError ?? entry.error, redact) ??
+            (rawStatus === 0
+              ? 'HTTP status 0 (transport failure)'
+              : statusKeyword === 'error'
+                ? 'Bruno reported status "error" (request failed before a response was received)'
+                : undefined));
+
+      if (statusCode === null && !transportError) {
+        incompleteRecordCount += 1;
+        if (!parsedUrl.rawPathForAttribution) {
+          unrecognisedCount += 1;
+        }
+      }
 
       const { headersPresent, normalizedHeaders } = normalizeResponseHeaders(
         entry.response?.headers,
@@ -122,6 +176,7 @@ export function adaptBrunoJsonReport(
         executionIndex: executions.length,
         iteration,
         cursorPosition: i,
+        sourceIndex: totalEntries - 1,
         itemId,
         reportedMissingItemId: false,
         requestName,
@@ -151,6 +206,27 @@ export function adaptBrunoJsonReport(
 
       executions.push(normExec);
     }
+  }
+
+  warnings.push(...entryWarnings.toWarnings());
+  checkRecognisedEntries({
+    formatLabel: 'Bruno CLI JSON',
+    entryLabel: 'results entries',
+    totalEntries,
+    unrecognisedEntries: unrecognisedCount,
+    hint: 'Ensure the report was generated with "bru run --reporter-json <file>".',
+    warnings,
+  });
+  if (skippedCount > 0) {
+    warnings.push(
+      `${String(skippedCount)} Bruno request(s) with status "skipped" were never sent and are excluded from all counts.`,
+    );
+  }
+  if (!hasDurationSummary && hasRuntime) {
+    // No run-level duration in the report: the sum of per-request runtimes is the best
+    // available lower bound for a sequential run.
+    totalDurationMs = runtimeSumMs;
+    hasDurationSummary = true;
   }
 
   const timingPrecision: TimingPrecision =

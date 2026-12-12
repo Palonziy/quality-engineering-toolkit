@@ -26,13 +26,14 @@ Every directory under `tools/<product-name>/` MUST satisfy:
 
 ### Decision
 
-Use **unidirectional `git subtree split` via a manually dispatched / tag-gated GitHub Actions workflow**:
+Use **unidirectional `git subtree split` via a manually dispatched GitHub Actions workflow** (`.github/workflows/sync-<product>.yml`, `workflow_dispatch` only, dry-run by default):
 
 - Source of truth: `quality-engineering-toolkit` (`main` branch).
 - Export command: `git subtree split --prefix=tools/<product> -b split/<product>`.
 - Push rule: Fast-forward only (`git push <target-remote> split/<product>:main`). **Never** use `--force` as a routine synchronization strategy.
 - Concurrency: Workflow `concurrency` group per target product (`sync-<product>`) with `cancel-in-progress: false` to serialize sync runs safely.
-- Authentication: Dedicated GitHub App installation token or fine-grained secret (`SYNC_REPO_TOKEN`) stored in GitHub Actions environment/repository secrets, scoped strictly to `contents:write` on the target standalone repository. No credentials in source files.
+- Authentication: A dedicated GitHub App installation token or fine-grained personal access token per product, stored as the repository secret `<PRODUCT>_SYNC_TOKEN` and scoped strictly to `contents:write` on the single target repository. The target is named by the repository variable `<PRODUCT>_TARGET_REPO` (`owner/repo`). The checkout step does not persist the workflow's own `GITHUB_TOKEN`, so the downstream push can only authenticate with the sync token. No credentials in source files.
+- Live pushes are refused unless the workflow runs from `refs/heads/main`; a live run with a missing secret or variable fails before pushing.
 - Failure handling: If a fast-forward push fails (for example, due to an unexpected commit on the downstream repository), the workflow fails loudly and blocks until a maintainer resolves the divergence in `quality-engineering-toolkit` first.
 
 ## 4. Handling External Contributions
@@ -40,7 +41,18 @@ Use **unidirectional `git subtree split` via a manually dispatched / tag-gated G
 1. Standalone repositories direct contributors to open issues and pull requests in `quality-engineering-toolkit` (documented in each product's `CONTRIBUTING.md`), or maintainers cherry-pick approved downstream patches into `tools/<product>/` in `quality-engineering-toolkit` before the next fast-forward sync.
 2. No automated bidirectional sync is permitted, preventing split-brain history.
 
-## 5. Release & Publishing Separation
+## 5. Continuous Integration Layout
+
+- `.github/workflows/ci.yml` in this repository is the only workflow GitHub executes for the monorepo. It verifies each changed tool on its supported runtimes and operating systems and exposes one aggregate status check (`Toolkit CI result`) for branch protection.
+- `tools/<product>/.github/workflows/*.yml` are **inert here**. They become active only in the standalone mirror, where the product directory is the repository root. Both must be kept equivalent: a check added to one belongs in the other.
+- Dependabot is configured once, in this repository, for the root workflows, every tool's dependency manifest, every tool's `action.yml`, and the tool-local workflows. Standalone mirrors do not run their own dependency automation.
+
+## 6. Release & Publishing Separation
 
 - Repository synchronization (`sync-*.yml`) and package/release publishing (e.g., `npm publish`, GitHub Release creation) are strictly separated.
 - Neither synchronization nor publishing runs automatically without explicit maintainer trigger and credentials.
+- Synchronization pushes the `main` branch only; it never creates or moves tags. A release is cut in three explicit steps:
+  1. Land the version bump and changelog entry for `tools/<product>/` on `main` here and tag it `<product>-vX.Y.Z`.
+  2. Run the product's sync workflow with `dry_run: false`.
+  3. Create the `vX.Y.Z` tag in the standalone repository on the synchronized commit. Product documentation that references `@vX.Y.Z` is only valid after this step.
+- Published release tags and their assets are immutable; a faulty release is superseded by a new patch version, never overwritten.

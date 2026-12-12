@@ -1,6 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ResolvedAuthMaterial } from '../auth/auth-provider.js';
-import { createSampleTemplateContext, interpolateTemplateString } from '../config/template-vars.js';
+import {
+  assertTemplateRefsResolved,
+  createSampleTemplateContext,
+  interpolateTemplateString,
+} from '../config/template-vars.js';
 import type {
   CacheDiagnosticsSummary,
   ConsistencyPolicyDocument,
@@ -8,9 +12,12 @@ import type {
   ExecutedSampleResult,
   ReadProbeConfig,
 } from '../domain/types.js';
+import { formatSafeSummary } from '../security/redaction.js';
 import {
   assertUrlSafetyPreFlight,
-  verifyTargetAddressPreConnect,
+  createCachedAddressVerifier,
+  type AddressVerifier,
+  type HostLookupFn,
 } from '../security/safety-guards.js';
 import {
   dispatchPinnedHttpRequest,
@@ -22,27 +29,69 @@ import {
   buildUrlWithParams,
   executeSetupSteps,
   executeWriteTrigger,
+  runWithLimiter,
   type ConcurrencyLimiter,
+  type LimiterSlot,
   type RequestBudget,
 } from './write-executor.js';
 
-function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimiter {
+/**
+ * FIFO concurrency limiter. A released slot is handed straight to the next waiter (the active
+ * count never dips in between), so the cap cannot be overshot, and every caller is told how long
+ * it queued so that wait can be kept out of request timeouts and reported on its own.
+ */
+export function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimiter {
+  const cap = Math.max(1, Math.floor(maxConcurrent));
   let active = 0;
-  const queue: Array<() => void> = [];
-  const cap = Math.max(1, maxConcurrent);
+  const queue: Array<{ cancelled: boolean; grant: () => void }> = [];
+
+  const release = (): void => {
+    for (;;) {
+      const next = queue.shift();
+      if (!next) {
+        active -= 1;
+        return;
+      }
+      if (next.cancelled) continue;
+      next.grant();
+      return;
+    }
+  };
 
   return {
-    async run<T>(fn: () => Promise<T>): Promise<T> {
-      if (active >= cap) {
-        await new Promise<void>((resolve) => queue.push(resolve));
+    async run<T>(fn: (slot: LimiterSlot) => Promise<T>, signal?: AbortSignal): Promise<T> {
+      let queueWaitMs = 0;
+      if (active < cap) {
+        active += 1;
+      } else {
+        const enqueuedNs = process.hrtime.bigint();
+        await new Promise<void>((resolve, reject) => {
+          const cancelError = (): Error =>
+            new Error('Cancelled while waiting for a safety.requestConcurrency slot.');
+          if (signal?.aborted) {
+            reject(cancelError());
+            return;
+          }
+          const waiter = {
+            cancelled: false,
+            grant: (): void => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            },
+          };
+          function onAbort(): void {
+            waiter.cancelled = true;
+            reject(cancelError());
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+          queue.push(waiter);
+        });
+        queueWaitMs = Number(process.hrtime.bigint() - enqueuedNs) / 1_000_000;
       }
-      active += 1;
       try {
-        return await fn();
+        return await fn({ queueWaitMs });
       } finally {
-        active -= 1;
-        const next = queue.shift();
-        if (next) next();
+        release();
       }
     },
   };
@@ -91,19 +140,36 @@ function buildProbeBatches(probes: ReadProbeConfig[]): ReadProbeConfig[][] {
   return batches;
 }
 
+interface CleanupOutcome {
+  status: 'passed' | 'failed' | 'skipped';
+  requestsSent: number;
+  detail: string | null;
+}
+
+/**
+ * Runs the configured cleanup request for one sample.
+ *
+ * Cleanup is deliberately NOT tied to the run's abort signal: after SIGINT/SIGTERM the resources
+ * created so far still have to be removed. It is bounded by its own time limit
+ * (`cleanup.timeoutMs`, covering auth refresh, queueing and the request) and by
+ * `cleanupAbortSignal`, which the CLI fires on a second interrupt.
+ */
 async function runSampleCleanup(options: {
   policy: ConsistencyPolicyDocument;
   authMap: Map<string, ResolvedAuthMaterial>;
   runtimeVars: Record<string, string>;
   tlsOptions: TlsRequestOptions;
+  redact: boolean;
   limiter?: ConcurrencyLimiter;
   budget?: RequestBudget;
-  abortSignal?: AbortSignal;
-}): Promise<{ status: 'passed' | 'failed'; requestsSent: number }> {
-  const { policy, authMap, runtimeVars, tlsOptions, limiter, budget, abortSignal } = options;
+  cleanupAbortSignal?: AbortSignal;
+  verifyAddress: AddressVerifier;
+}): Promise<CleanupOutcome> {
+  const { policy, authMap, runtimeVars, tlsOptions, redact, limiter, budget, verifyAddress } =
+    options;
   const cleanup = policy.scenario.cleanup;
   if (!cleanup || !cleanup.enabled) {
-    return { status: 'passed', requestsSent: 0 };
+    return { status: 'passed', requestsSent: 0, detail: null };
   }
 
   const authMat = (cleanup.auth ? authMap.get(cleanup.auth) : authMap.get('default')) ?? {
@@ -111,10 +177,29 @@ async function runSampleCleanup(options: {
     queryParams: {},
     secretValues: [],
   };
-  await authMat.refreshIfExpired?.();
+  const safe = (text: string): string => formatSafeSummary(text, redact, authMat.secretValues, 300);
 
-  let consumedBudget = false;
   try {
+    assertTemplateRefsResolved(
+      [cleanup.path, cleanup.query ?? {}, cleanup.headers ?? {}],
+      runtimeVars,
+      'scenario.cleanup',
+    );
+  } catch (err) {
+    return {
+      status: 'skipped',
+      requestsSent: 0,
+      detail: `Cleanup not attempted: ${safe(err instanceof Error ? err.message : String(err))}`,
+    };
+  }
+
+  const timeLimit = AbortSignal.timeout(cleanup.timeoutMs);
+  const signal = options.cleanupAbortSignal
+    ? AbortSignal.any([options.cleanupAbortSignal, timeLimit])
+    : timeLimit;
+  let requestsSent = 0;
+  try {
+    await authMat.refreshIfExpired?.();
     const url = buildUrlWithParams(
       policy.target.baseUrl,
       cleanup.path,
@@ -128,11 +213,7 @@ async function runSampleCleanup(options: {
       policy.target.environment,
       'cleanup.url',
     );
-    const pinned = await verifyTargetAddressPreConnect(
-      url.toString(),
-      policy.safety,
-      policy.target.environment,
-    );
+    const pinned = await verifyAddress(url.toString());
     const headers: Record<string, string> = {
       accept: 'application/json, text/plain, */*',
       ...authMat.headers,
@@ -141,30 +222,45 @@ async function runSampleCleanup(options: {
       headers[hk.toLowerCase()] = interpolateTemplateString(hv, runtimeVars, false);
     }
 
-    if (budget && !budget.tryConsume()) {
-      return { status: 'failed', requestsSent: 0 };
+    const res = await runWithLimiter(
+      limiter,
+      () => {
+        if (signal.aborted) {
+          throw new Error('Cleanup time limit reached before the request could be sent.');
+        }
+        if (budget && !budget.tryConsume()) {
+          throw new Error(
+            `safety.maxTotalRequests (${String(policy.safety.maxTotalRequests)}) exhausted before cleanup could be sent.`,
+          );
+        }
+        requestsSent = 1;
+        return dispatchPinnedHttpRequest({
+          url,
+          method: cleanup.method,
+          headers,
+          signal,
+          maxResponseBytes: policy.safety.maxResponseBytes,
+          pinnedAddress: pinned,
+          tlsOptions,
+        });
+      },
+      signal,
+    );
+    if (cleanup.expectedStatus.includes(res.status)) {
+      return { status: 'passed', requestsSent, detail: null };
     }
-    consumedBudget = true;
-
-    const timeoutSig = AbortSignal.timeout(cleanup.timeoutMs);
-    const signal = abortSignal ? AbortSignal.any([abortSignal, timeoutSig]) : timeoutSig;
-    const dispatch = () =>
-      dispatchPinnedHttpRequest({
-        url,
-        method: cleanup.method,
-        headers,
-        signal,
-        maxResponseBytes: policy.safety.maxResponseBytes,
-        pinnedAddress: pinned,
-        tlsOptions,
-      });
-    const res = limiter ? await limiter.run(dispatch) : await dispatch();
     return {
-      status: cleanup.expectedStatus.includes(res.status) ? 'passed' : 'failed',
-      requestsSent: 1,
+      status: 'failed',
+      requestsSent,
+      detail: `Cleanup ${cleanup.method} returned HTTP ${String(res.status)}; expected [${cleanup.expectedStatus.join(', ')}].`,
     };
-  } catch {
-    return { status: 'failed', requestsSent: consumedBudget ? 1 : 0 };
+  } catch (err) {
+    const reason = timeLimit.aborted
+      ? `Cleanup exceeded its time limit (${String(cleanup.timeoutMs)}ms).`
+      : options.cleanupAbortSignal?.aborted
+        ? 'Cleanup cancelled by a second interrupt.'
+        : safe(err instanceof Error ? err.message : String(err));
+    return { status: 'failed', requestsSent, detail: `Cleanup failed: ${reason}` };
   }
 }
 
@@ -178,6 +274,8 @@ async function executeSingleSample(options: {
   limiter: ConcurrencyLimiter;
   budget: RequestBudget;
   abortSignal?: AbortSignal;
+  cleanupAbortSignal?: AbortSignal;
+  verifyAddress: AddressVerifier;
 }): Promise<{
   sample: ExecutedSampleResult;
   requestsSent: number;
@@ -193,6 +291,7 @@ async function executeSingleSample(options: {
     limiter,
     budget,
     abortSignal,
+    verifyAddress,
   } = options;
   const templateVars = createSampleTemplateContext(sampleIndex);
   const sampleId = `${policy.scenario.id}#${String(sampleIndex)}`;
@@ -214,13 +313,14 @@ async function executeSingleSample(options: {
       limiter,
       budget,
       ...(abortSignal ? { abortSignal } : {}),
+      verifyAddress,
     });
     requestsSent += setupRes.requestsSent;
+    // Kept even when a later step failed: cleanup needs them to remove what earlier steps made.
+    setupVars = setupRes.extractedVars;
+    setupTypedVars = setupRes.extractedTypedVars;
     if (!setupRes.ok) {
       setupFailedOutcome = setupRes.failedOutcome;
-    } else {
-      setupVars = setupRes.extractedVars;
-      setupTypedVars = setupRes.extractedTypedVars;
     }
   }
 
@@ -250,6 +350,7 @@ async function executeSingleSample(options: {
       limiter,
       budget,
       ...(abortSignal ? { abortSignal } : {}),
+      verifyAddress,
     });
     requestsSent += writeOutcome.requestsSent;
   } else {
@@ -285,6 +386,8 @@ async function executeSingleSample(options: {
     writeOutcome.writeResult.outcome === 'success' ||
     writeOutcome.writeResult.outcome === 'skipped_readonly';
 
+  let cleanupStatus: ExecutedSampleResult['cleanupStatus'] = 'not_configured';
+  let cleanupDetail: string | null = null;
   try {
     if (!writeOk) {
       for (const probe of policy.scenario.probes) {
@@ -349,6 +452,7 @@ async function executeSingleSample(options: {
               limiter,
               budget,
               ...(abortSignal ? { abortSignal } : {}),
+              verifyAddress,
             });
             probeResults[probe.name] = out.result;
             return out;
@@ -366,34 +470,25 @@ async function executeSingleSample(options: {
       }
     }
   } finally {
-    // Cleanup only runs if configured & enabled and write actually executed or readonly cleanup wanted
-    let cleanupStatus: ExecutedSampleResult['cleanupStatus'] = 'not_configured';
+    // Always attempted when enabled — after a failed write, a failed setup step or an aborted
+    // run alike. It is skipped only when the variables its request needs were never produced.
     if (policy.scenario.cleanup?.enabled) {
-      if (
-        writeOutcome.writeResult.executed &&
-        writeOutcome.writeResult.outcome === 'failed_status'
-      ) {
-        cleanupStatus = 'skipped';
-      } else {
-        const cleanRes = await runSampleCleanup({
-          policy,
-          authMap,
-          runtimeVars,
-          tlsOptions,
-          limiter,
-          budget,
-          ...(abortSignal ? { abortSignal } : {}),
-        });
-        requestsSent += cleanRes.requestsSent;
-        cleanupStatus = cleanRes.status;
-      }
+      const cleanRes = await runSampleCleanup({
+        policy,
+        authMap,
+        runtimeVars,
+        tlsOptions,
+        redact,
+        limiter,
+        budget,
+        ...(options.cleanupAbortSignal ? { cleanupAbortSignal: options.cleanupAbortSignal } : {}),
+        verifyAddress,
+      });
+      requestsSent += cleanRes.requestsSent;
+      cleanupStatus = cleanRes.status;
+      cleanupDetail = cleanRes.detail;
     }
-    // Attach cleanup status via outer return reference below
-    Object.assign(runtimeVars, { __cleanupStatus: cleanupStatus });
   }
-
-  const cleanupStatus = (runtimeVars['__cleanupStatus'] ??
-    'not_configured') as ExecutedSampleResult['cleanupStatus'];
 
   return {
     sample: {
@@ -403,6 +498,7 @@ async function executeSingleSample(options: {
       write: writeOutcome.writeResult,
       probes: probeResults,
       cleanupStatus,
+      cleanupDetail,
     },
     requestsSent,
     cacheStatsByProbe,
@@ -455,13 +551,24 @@ function mergeProbeCacheStats(
 export async function executeConsistencySuite(
   policy: ConsistencyPolicyDocument,
   authMap: Map<string, ResolvedAuthMaterial>,
-  options: { redact?: boolean; abortSignal?: AbortSignal } = {},
+  options: {
+    redact?: boolean;
+    /** Stops scheduling and in-flight probing (first SIGINT/SIGTERM). Cleanup still runs. */
+    abortSignal?: AbortSignal;
+    /** Cancels cleanup requests as well (second interrupt). */
+    cleanupAbortSignal?: AbortSignal;
+    /** Resolver override for DNS pinning (tests). */
+    lookup?: HostLookupFn;
+  } = {},
 ): Promise<SuiteExecutionResult> {
   const redact = options.redact ?? true;
   const tlsOptions = loadTlsRequestOptions(policy.safety.tls);
   const batches = buildProbeBatches(policy.scenario.probes);
   const limiter = createConcurrencyLimiter(policy.safety.requestConcurrency);
   const budget = createRequestBudget(policy.safety.maxTotalRequests);
+  const verifyAddress = createCachedAddressVerifier(policy.safety, policy.target.environment, {
+    ...(options.lookup ? { lookup: options.lookup } : {}),
+  });
   const totalSamples = policy.scenario.samples;
   const samples: Array<ExecutedSampleResult | undefined> = new Array<
     ExecutedSampleResult | undefined
@@ -527,6 +634,8 @@ export async function executeConsistencySuite(
         limiter,
         budget,
         ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+        ...(options.cleanupAbortSignal ? { cleanupAbortSignal: options.cleanupAbortSignal } : {}),
+        verifyAddress,
       });
       samples[idx] = out.sample;
       totalHttpRequests += out.requestsSent;

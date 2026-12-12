@@ -1,18 +1,26 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ResolvedAuthMaterial } from '../auth/auth-provider.js';
-import { interpolateTemplateString, interpolateTemplateValue } from '../config/template-vars.js';
+import {
+  assertTemplateRefsResolved,
+  interpolateTemplateString,
+  interpolateTemplateValue,
+} from '../config/template-vars.js';
 import type {
   ConsistencyPolicyDocument,
   ExecutedProbeResult,
+  ObservationClassification,
   ProbeObservationSummary,
+  ProbeOutcome,
   ReadProbeConfig,
 } from '../domain/types.js';
+import { round2 } from '../metrics/percentile.js';
 import { formatSafeSummary } from '../security/redaction.js';
 import {
   assertUrlSafetyPreFlight,
   verifyTargetAddressPreConnect,
+  type AddressVerifier,
 } from '../security/safety-guards.js';
-import { extractSelectorTypedValue } from './assertions.js';
+import { extractSelectorTypedValue, normalizeEtag } from './assertions.js';
 import { classifyProbeResponse } from './classifier.js';
 import {
   dispatchPinnedHttpRequest,
@@ -22,11 +30,14 @@ import {
 import { createMonotonicityState } from './monotonicity.js';
 import {
   buildUrlWithParams,
+  runWithLimiter,
   type ConcurrencyLimiter,
   type RequestBudget,
 } from './write-executor.js';
 
 const MAX_REDIRECT_HOPS = 3;
+/** Smallest head start (ms) the final read gets before the overall deadline. */
+const MIN_FINAL_READ_RESERVE_MS = 10;
 
 function nsToMs(ns: bigint): number {
   return Number(ns) / 1_000_000;
@@ -39,9 +50,8 @@ function msToNs(ms: number): bigint {
 function parseRetryAfterMs(raw: string | undefined): number | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  const num = Number(trimmed);
-  if (Number.isFinite(num) && num >= 0) {
-    return num * 1000;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
   }
   const ts = Date.parse(trimmed);
   if (!Number.isNaN(ts)) {
@@ -52,8 +62,8 @@ function parseRetryAfterMs(raw: string | undefined): number | null {
 }
 
 async function interruptibleSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
-  if (ms <= 0) return true;
   if (signal?.aborted) return false;
+  if (ms <= 0) return true;
   try {
     await delay(ms, undefined, signal ? { signal } : {});
     return true;
@@ -62,127 +72,172 @@ async function interruptibleSleep(ms: number, signal?: AbortSignal): Promise<boo
   }
 }
 
+type HttpFailureKind =
+  'aborted' | 'timeout' | 'deadline' | 'redirect_blocked' | 'safety_blocked' | 'network';
+
+/** Stops an attempt after a concurrency slot was granted but before anything was sent. */
+class PreDispatchStop extends Error {
+  readonly kind: HttpFailureKind;
+
+  constructor(kind: HttpFailureKind, message: string) {
+    super(message);
+    this.name = 'PreDispatchStop';
+    this.kind = kind;
+  }
+}
+
+type HttpOnceResult =
+  | { ok: true; response: RawHttpResponse; requestsSent: number; queueWaitMs: number }
+  | {
+      ok: false;
+      kind: HttpFailureKind;
+      message: string;
+      requestsSent: number;
+      queueWaitMs: number;
+    };
+
 async function executeSafeHttpOnce(options: {
   initialUrl: URL;
   method: string;
   initialHeaders: Record<string, string>;
   initialBody?: string;
-  timeoutMs: number;
+  requestTimeoutMs: number;
+  /** Absolute monotonic deadline; the request timeout never extends past it. */
+  deadlineNs?: bigint;
   policy: ConsistencyPolicyDocument;
   tlsOptions: TlsRequestOptions;
   limiter?: ConcurrencyLimiter;
   budget?: RequestBudget;
   abortSignal?: AbortSignal;
-}): Promise<
-  | { ok: true; response: RawHttpResponse; requestsSent: number }
-  | {
-      ok: false;
-      kind: 'aborted' | 'timeout' | 'redirect_blocked' | 'safety_blocked' | 'network';
-      message: string;
-      requestsSent: number;
-    }
-> {
+  verifyAddress: AddressVerifier;
+}): Promise<HttpOnceResult> {
   const {
     initialUrl,
     method,
     initialHeaders,
     initialBody,
-    timeoutMs,
+    requestTimeoutMs,
+    deadlineNs,
     policy,
     tlsOptions,
     limiter,
     budget,
     abortSignal,
+    verifyAddress,
   } = options;
-  const timeoutSig = AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)));
-  const signal = abortSignal ? AbortSignal.any([abortSignal, timeoutSig]) : timeoutSig;
 
   let currentUrl = initialUrl;
   let currentMethod = method;
   const headers = { ...initialHeaders };
   let currentBody = initialBody;
   let requestsSent = 0;
+  let queueWaitMs = 0;
+  // Created when the first hop leaves the queue: time spent waiting for a
+  // safety.requestConcurrency slot must not eat into the per-request timeout.
+  let timeoutSig: AbortSignal | undefined;
+  let effectiveTimeoutMs = requestTimeoutMs;
+
+  const fail = (kind: HttpFailureKind, message: string): HttpOnceResult => ({
+    ok: false,
+    kind,
+    message,
+    requestsSent,
+    queueWaitMs,
+  });
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
       if (abortSignal?.aborted) {
-        return {
-          ok: false,
-          kind: 'aborted',
-          message: 'Execution cancelled by user/signal.',
-          requestsSent,
-        };
-      }
-      assertUrlSafetyPreFlight(
-        currentUrl.toString(),
-        policy.safety,
-        policy.target.environment,
-        'probe.url',
-      );
-      const pinned = await verifyTargetAddressPreConnect(
-        currentUrl.toString(),
-        policy.safety,
-        policy.target.environment,
-      );
-      if (budget && !budget.tryConsume()) {
-        return {
-          ok: false,
-          kind: 'safety_blocked',
-          message: `Safety refusal: exceeded runtime safety.maxTotalRequests (${String(policy.safety.maxTotalRequests)}).`,
-          requestsSent,
-        };
+        return fail('aborted', 'Execution cancelled by user/signal.');
       }
 
-      requestsSent += 1;
-      const dispatch = () =>
-        dispatchPinnedHttpRequest({
-          url: currentUrl,
-          method: currentMethod,
-          headers,
-          ...(currentBody !== undefined ? { body: currentBody } : {}),
-          signal,
-          maxResponseBytes: policy.safety.maxResponseBytes,
-          pinnedAddress: pinned,
-          tlsOptions,
-        });
-      const res = limiter ? await limiter.run(dispatch) : await dispatch();
+      let pinned: Awaited<ReturnType<AddressVerifier>>;
+      try {
+        assertUrlSafetyPreFlight(
+          currentUrl.toString(),
+          policy.safety,
+          policy.target.environment,
+          'probe.url',
+        );
+        pinned = await verifyAddress(currentUrl.toString());
+      } catch (err) {
+        const errObj = err as NodeJS.ErrnoException;
+        // A resolver failure (ENOTFOUND, EAI_AGAIN) is a network problem; everything else raised
+        // here is a deliberate safety refusal.
+        return fail(typeof errObj.code === 'string' ? 'network' : 'safety_blocked', errObj.message);
+      }
+
+      const hopUrl = currentUrl;
+      const hopMethod = currentMethod;
+      const hopBody = currentBody;
+      const res = await runWithLimiter(
+        limiter,
+        (slot) => {
+          queueWaitMs += slot.queueWaitMs;
+          if (abortSignal?.aborted) {
+            throw new PreDispatchStop('aborted', 'Execution cancelled by user/signal.');
+          }
+          if (!timeoutSig) {
+            if (deadlineNs !== undefined) {
+              const remainingMs = nsToMs(deadlineNs - process.hrtime.bigint());
+              if (remainingMs <= 0) {
+                throw new PreDispatchStop(
+                  'deadline',
+                  `Overall deadline passed while waiting ${slot.queueWaitMs.toFixed(1)}ms for a safety.requestConcurrency slot; no request was sent.`,
+                );
+              }
+              effectiveTimeoutMs = Math.min(requestTimeoutMs, remainingMs);
+            }
+            timeoutSig = AbortSignal.timeout(Math.max(1, Math.ceil(effectiveTimeoutMs)));
+          }
+          if (budget && !budget.tryConsume()) {
+            throw new PreDispatchStop(
+              'safety_blocked',
+              `Safety refusal: exceeded runtime safety.maxTotalRequests (${String(policy.safety.maxTotalRequests)}).`,
+            );
+          }
+          requestsSent += 1;
+          return dispatchPinnedHttpRequest({
+            url: hopUrl,
+            method: hopMethod,
+            headers,
+            ...(hopBody !== undefined ? { body: hopBody } : {}),
+            signal: abortSignal ? AbortSignal.any([abortSignal, timeoutSig]) : timeoutSig,
+            maxResponseBytes: policy.safety.maxResponseBytes,
+            pinnedAddress: pinned,
+            tlsOptions,
+          });
+        },
+        abortSignal,
+      );
 
       const isRedirect = res.status >= 300 && res.status < 400;
       if (!isRedirect || policy.safety.followRedirects === 'never') {
-        return { ok: true, response: res, requestsSent };
+        return { ok: true, response: res, requestsSent, queueWaitMs };
       }
 
       const loc = res.headers['location'];
       if (!loc) {
-        return { ok: true, response: res, requestsSent };
+        return { ok: true, response: res, requestsSent, queueWaitMs };
       }
 
       let nextUrl: URL;
       try {
         nextUrl = new URL(loc, currentUrl);
       } catch {
-        return {
-          ok: false,
-          kind: 'redirect_blocked',
-          message: 'Malformed redirect Location URL.',
-          requestsSent,
-        };
+        return fail('redirect_blocked', 'Malformed redirect Location URL.');
       }
       if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        return {
-          ok: false,
-          kind: 'redirect_blocked',
-          message: `Blocked redirect to disallowed protocol "${nextUrl.protocol}".`,
-          requestsSent,
-        };
+        return fail(
+          'redirect_blocked',
+          `Blocked redirect to disallowed protocol "${nextUrl.protocol}".`,
+        );
       }
       if (nextUrl.origin !== currentUrl.origin) {
-        return {
-          ok: false,
-          kind: 'redirect_blocked',
-          message: `Blocked cross-origin redirect from "${currentUrl.origin}" to "${nextUrl.origin}".`,
-          requestsSent,
-        };
+        return fail(
+          'redirect_blocked',
+          `Blocked cross-origin redirect from "${currentUrl.origin}" to "${nextUrl.origin}".`,
+        );
       }
 
       if (
@@ -199,40 +254,37 @@ async function executeSafeHttpOnce(options: {
 
       currentUrl = nextUrl;
       if (hop === MAX_REDIRECT_HOPS) {
-        return {
-          ok: false,
-          kind: 'redirect_blocked',
-          message: `Exceeded maximum safe redirect hops (${String(MAX_REDIRECT_HOPS)}).`,
-          requestsSent,
-        };
+        return fail(
+          'redirect_blocked',
+          `Exceeded maximum safe redirect hops (${String(MAX_REDIRECT_HOPS)}).`,
+        );
       }
     }
-    return { ok: false, kind: 'network', message: 'No response received.', requestsSent };
+    return fail('network', 'No response received.');
   } catch (err) {
+    if (err instanceof PreDispatchStop) {
+      return fail(err.kind, err.message);
+    }
     const errObj = err as Error;
     if (abortSignal?.aborted) {
-      return {
-        ok: false,
-        kind: 'aborted',
-        message: 'Execution cancelled by user/signal.',
-        requestsSent,
-      };
+      return fail('aborted', 'Execution cancelled by user/signal.');
     }
+    const armedTimeout = timeoutSig;
     const isTimeout =
-      timeoutSig.aborted || errObj.name === 'TimeoutError' || errObj.name === 'AbortError';
+      Boolean(armedTimeout?.aborted) ||
+      errObj.name === 'TimeoutError' ||
+      errObj.name === 'AbortError';
     if (isTimeout) {
-      return {
-        ok: false,
-        kind: 'timeout',
-        message: `HTTP attempt timed out after ${String(Math.floor(timeoutMs))}ms.`,
-        requestsSent,
-      };
+      return fail(
+        'timeout',
+        `HTTP attempt timed out after ${String(Math.ceil(effectiveTimeoutMs))}ms.`,
+      );
     }
     const msg = errObj.message;
     if (msg.includes('Safety refusal') || msg.includes('allowedHosts')) {
-      return { ok: false, kind: 'safety_blocked', message: msg, requestsSent };
+      return fail('safety_blocked', msg);
     }
-    return { ok: false, kind: 'network', message: msg, requestsSent };
+    return fail('network', msg);
   }
 }
 
@@ -253,6 +305,27 @@ export interface ProbeExecutionOutput {
   cacheStats?: ProbeCacheStats;
 }
 
+function failureKindToClassification(kind: HttpFailureKind): ObservationClassification {
+  if (kind === 'timeout') return 'TRANSIENT_REQ_TIMEOUT';
+  if (kind === 'redirect_blocked') return 'TERMINAL_REDIRECT_BLOCKED';
+  if (kind === 'safety_blocked') return 'TERMINAL_SAFETY_BLOCKED';
+  return 'TERMINAL_NETWORK_ERROR';
+}
+
+/**
+ * How long before the overall deadline the last read is dispatched. Derived from the slowest
+ * response seen so far (doubled, plus a small constant), capped by the per-request timeout and by
+ * half of the remaining budget so the read is never scheduled in the past.
+ */
+function computeFinalReadReserveMs(
+  maxObservedRttMs: number,
+  requestTimeoutMs: number,
+  remainingMs: number,
+): number {
+  const estimate = Math.max(MIN_FINAL_READ_RESERVE_MS, 2 * maxObservedRttMs + 5);
+  return Math.min(estimate, requestTimeoutMs, remainingMs / 2);
+}
+
 export async function executeReadProbeWithDeadline(options: {
   probe: ReadProbeConfig;
   policy: ConsistencyPolicyDocument;
@@ -266,6 +339,7 @@ export async function executeReadProbeWithDeadline(options: {
   limiter?: ConcurrencyLimiter;
   budget?: RequestBudget;
   abortSignal?: AbortSignal;
+  verifyAddress?: AddressVerifier;
 }): Promise<ProbeExecutionOutput> {
   const {
     probe,
@@ -281,70 +355,23 @@ export async function executeReadProbeWithDeadline(options: {
     budget,
     abortSignal,
   } = options;
+  const cfg = probe.consistency;
+  const verifyAddress: AddressVerifier =
+    options.verifyAddress ??
+    ((rawUrl) => verifyTargetAddressPreConnect(rawUrl, policy.safety, policy.target.environment));
 
   const pollStartNs = process.hrtime.bigint();
   const pollStartedOffsetMs = Math.max(0, nsToMs(pollStartNs - writeEndNs));
-  const overallDeadlineNs = writeEndNs + msToNs(probe.consistency.overallTimeoutMs);
+  const overallDeadlineNs = writeEndNs + msToNs(cfg.overallTimeoutMs);
+  const elapsedSinceWriteMs = (atNs: bigint = process.hrtime.bigint()): number =>
+    Math.max(0, nsToMs(atNs - writeEndNs));
+  const remainingBudgetMs = (): number => nsToMs(overallDeadlineNs - process.hrtime.bigint());
 
   const authMat = (probe.auth ? authMap.get(probe.auth) : authMap.get('default')) ?? {
     headers: {},
     queryParams: {},
     secretValues: [],
   };
-
-  const targetUrl = buildUrlWithParams(
-    policy.target.baseUrl,
-    probe.path,
-    runtimeVars,
-    probe.query,
-    authMat.queryParams,
-  );
-
-  const reqHeaders: Record<string, string> = {
-    accept: 'application/json, text/plain, */*',
-    ...authMat.headers,
-  };
-  for (const [hk, hv] of Object.entries(probe.headers ?? {})) {
-    reqHeaders[hk.toLowerCase()] = interpolateTemplateString(hv, runtimeVars, false);
-  }
-
-  let bodyStr: string | undefined;
-  if (probe.body !== undefined && probe.method !== 'GET' && probe.method !== 'HEAD') {
-    const resolvedBody = interpolateTemplateValue(probe.body, runtimeVars);
-    bodyStr = typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody);
-    if (!('content-type' in reqHeaders)) {
-      reqHeaders['content-type'] = 'application/json';
-    }
-  }
-
-  if (probe.consistency.initialDelayMs > 0) {
-    const remainingBeforeDelay = nsToMs(overallDeadlineNs - process.hrtime.bigint());
-    const slept = await interruptibleSleep(
-      Math.min(probe.consistency.initialDelayMs, Math.max(0, remainingBeforeDelay - 5)),
-      abortSignal,
-    );
-    if (!slept) {
-      return {
-        result: {
-          probeName: probe.name,
-          outcome: 'terminal_error',
-          sloMet: null,
-          convergenceMs: null,
-          attempts: 0,
-          transientCount: 0,
-          pollStartedOffsetMs,
-          lastObservedStatus: null,
-          lastStaleSummary: null,
-          failureReason: 'Probe cancelled during initialDelayMs.',
-          monotonicityEvent: null,
-          milestones: [],
-        },
-        extractedVars: {},
-        extractedTypedVars: {},
-        requestsSent: 0,
-      };
-    }
-  }
 
   const monotonicState = createMonotonicityState();
   const milestones: ProbeObservationSummary[] = [];
@@ -353,9 +380,14 @@ export async function executeReadProbeWithDeadline(options: {
   let transientCount = 0;
   let lastStatus: number | null = null;
   let lastStaleSummary: string | null = null;
-  let currentIntervalMs = probe.consistency.pollIntervalMs;
-  let activeIfNoneMatch: string | null =
-    probe.consistency.useConditionalEtag && writeEtag ? writeEtag : null;
+  let currentIntervalMs = cfg.pollIntervalMs;
+  let queueWaitMsTotal = 0;
+  let truncatedResponses = 0;
+  let maxObservedRttMs = 0;
+  // Dispatch time of the most recent read that was still not converged (0 = none yet).
+  let lastNonConvergedElapsedMs = 0;
+  const staleEtags = new Set<string>();
+  let activeIfNoneMatch: string | null = cfg.useConditionalEtag && writeEtag ? writeEtag : null;
   const cacheStats: ProbeCacheStats = {
     cacheHitCount: 0,
     cacheMissCount: 0,
@@ -409,81 +441,186 @@ export async function executeReadProbeWithDeadline(options: {
     }
   };
 
-  for (;;) {
-    if (abortSignal?.aborted) {
-      return {
-        result: {
-          probeName: probe.name,
-          outcome: 'terminal_error',
-          sloMet: null,
-          convergenceMs: null,
-          attempts,
-          transientCount,
-          pollStartedOffsetMs,
-          lastObservedStatus: lastStatus,
-          lastStaleSummary,
-          failureReason: 'Execution cancelled by user/signal.',
-          monotonicityEvent: null,
-          milestones,
-        },
-        extractedVars: {},
-        extractedTypedVars: {},
-        requestsSent: totalRequestsSent,
-      };
-    }
+  const finish = (fields: {
+    outcome: ProbeOutcome;
+    sloMet: boolean | null;
+    failureReason: string | null;
+    convergenceMs?: number;
+    monotonicityEvent?: string | null;
+    lastObservedStatus?: number | null;
+    lastStaleSummary?: string | null;
+    extractedVars?: Record<string, string>;
+    extractedTypedVars?: Record<string, unknown>;
+  }): ProbeExecutionOutput => ({
+    result: {
+      probeName: probe.name,
+      outcome: fields.outcome,
+      sloMet: fields.sloMet,
+      convergenceMs: fields.convergenceMs ?? null,
+      attempts,
+      transientCount,
+      pollStartedOffsetMs,
+      lastObservedStatus:
+        fields.lastObservedStatus !== undefined ? fields.lastObservedStatus : lastStatus,
+      lastStaleSummary:
+        fields.lastStaleSummary !== undefined ? fields.lastStaleSummary : lastStaleSummary,
+      failureReason: fields.failureReason,
+      monotonicityEvent: fields.monotonicityEvent ?? null,
+      milestones,
+      convergenceLowerBoundMs:
+        fields.convergenceMs !== undefined ? round2(lastNonConvergedElapsedMs) : null,
+      queueWaitMs: round2(queueWaitMsTotal),
+      truncatedResponses,
+    },
+    extractedVars: fields.extractedVars ?? {},
+    extractedTypedVars: fields.extractedTypedVars ?? {},
+    requestsSent: totalRequestsSent,
+    ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
+  });
 
-    const nowNs = process.hrtime.bigint();
-    const remainingMs = nsToMs(overallDeadlineNs - nowNs);
-    if (remainingMs <= 0) {
-      return {
-        result: {
-          probeName: probe.name,
-          outcome: 'timed_out',
-          sloMet: false,
-          convergenceMs: null,
-          attempts,
-          transientCount,
-          pollStartedOffsetMs,
-          lastObservedStatus: lastStatus,
-          lastStaleSummary,
-          failureReason: `Probe did not converge within overallTimeoutMs (${String(probe.consistency.overallTimeoutMs)}ms).`,
-          monotonicityEvent: null,
-          milestones,
-        },
-        extractedVars: {},
-        extractedTypedVars: {},
-        requestsSent: totalRequestsSent,
-      };
-    }
+  const timedOut = (reason?: string): ProbeExecutionOutput =>
+    finish({
+      outcome: 'timed_out',
+      sloMet: false,
+      failureReason:
+        reason ??
+        `Probe did not converge within overallTimeoutMs (${String(cfg.overallTimeoutMs)}ms).`,
+    });
 
-    await authMat.refreshIfExpired?.();
+  const safe = (text: string, maxLength = 220): string =>
+    formatSafeSummary(text, redact, authMat.secretValues, maxLength);
+
+  // Build the request once. A placeholder nothing produced, or a path that would traverse out of
+  // the configured route, is reported against the probe without sending anything.
+  let targetUrl: URL;
+  const reqHeaders: Record<string, string> = {
+    accept: 'application/json, text/plain, */*',
+    ...authMat.headers,
+  };
+  let bodyStr: string | undefined;
+  try {
+    assertTemplateRefsResolved(
+      [probe.headers ?? {}, probe.body, probe.assertions, probe.terminalConditions ?? []],
+      runtimeVars,
+      `probe "${probe.name}"`,
+    );
+    targetUrl = buildUrlWithParams(
+      policy.target.baseUrl,
+      probe.path,
+      runtimeVars,
+      probe.query,
+      authMat.queryParams,
+    );
+    for (const [hk, hv] of Object.entries(probe.headers ?? {})) {
+      reqHeaders[hk.toLowerCase()] = interpolateTemplateString(hv, runtimeVars, false);
+    }
+    if (probe.body !== undefined && probe.method !== 'GET' && probe.method !== 'HEAD') {
+      const resolvedBody = interpolateTemplateValue(probe.body, runtimeVars);
+      bodyStr = typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody);
+      if (!('content-type' in reqHeaders)) {
+        reqHeaders['content-type'] = 'application/json';
+      }
+    }
+  } catch (err) {
+    return finish({
+      outcome: 'terminal_error',
+      sloMet: null,
+      failureReason: `Probe request could not be built: ${safe(err instanceof Error ? err.message : String(err), 400)}`,
+    });
+  }
+
+  /** Refreshes auth; returns a redacted reason when the credentials can no longer be renewed. */
+  const refreshAuth = async (): Promise<string | null> => {
+    try {
+      await authMat.refreshIfExpired?.();
+    } catch (err) {
+      return safe(err instanceof Error ? err.message : String(err), 300);
+    }
     if (authMat.headers['authorization']) {
       reqHeaders['authorization'] = authMat.headers['authorization'];
     }
-    const pollHeaders = activeIfNoneMatch
-      ? { ...reqHeaders, 'if-none-match': activeIfNoneMatch }
+    return null;
+  };
+
+  if (cfg.initialDelayMs > 0) {
+    const slept = await interruptibleSleep(
+      Math.min(cfg.initialDelayMs, Math.max(0, remainingBudgetMs() - 5)),
+      abortSignal,
+    );
+    if (!slept) {
+      return finish({
+        outcome: 'terminal_error',
+        sloMet: null,
+        failureReason: 'Probe cancelled during initialDelayMs.',
+      });
+    }
+  }
+
+  let finalReadDone = false;
+
+  for (;;) {
+    if (abortSignal?.aborted) {
+      return finish({
+        outcome: 'terminal_error',
+        sloMet: null,
+        failureReason: 'Execution cancelled by user/signal.',
+      });
+    }
+    if (remainingBudgetMs() <= 0) {
+      return timedOut();
+    }
+
+    const authFailure = await refreshAuth();
+    if (authFailure !== null) {
+      recordMilestone({
+        attempt: attempts + 1,
+        elapsedMs: elapsedSinceWriteMs(),
+        status: null,
+        classification: 'TERMINAL_AUTH_ERROR',
+        etag: null,
+        lastModified: null,
+        detail: authFailure,
+      });
+      return finish({ outcome: 'terminal_error', sloMet: null, failureReason: authFailure });
+    }
+
+    const sentIfNoneMatch = activeIfNoneMatch;
+    const pollHeaders = sentIfNoneMatch
+      ? { ...reqHeaders, 'if-none-match': sentIfNoneMatch }
       : reqHeaders;
 
     attempts += 1;
-    const reqBudgetMs = Math.min(probe.consistency.requestTimeoutMs, remainingMs);
     const httpOutcome = await executeSafeHttpOnce({
       initialUrl: targetUrl,
       method: probe.method,
       initialHeaders: pollHeaders,
       ...(bodyStr !== undefined ? { initialBody: bodyStr } : {}),
-      timeoutMs: reqBudgetMs,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+      deadlineNs: overallDeadlineNs,
       policy,
       tlsOptions,
       ...(limiter ? { limiter } : {}),
       ...(budget ? { budget } : {}),
       ...(abortSignal ? { abortSignal } : {}),
+      verifyAddress,
     });
     totalRequestsSent += httpOutcome.requestsSent;
+    queueWaitMsTotal += httpOutcome.queueWaitMs;
+    const queueInfo =
+      httpOutcome.queueWaitMs > 0 ? { queueWaitMs: round2(httpOutcome.queueWaitMs) } : {};
 
-    const elapsedMs = Math.max(0, nsToMs(process.hrtime.bigint() - writeEndNs));
+    let retryAfterMs: number | null = null;
 
     if (!httpOutcome.ok) {
-      const safeMsg = formatSafeSummary(httpOutcome.message, redact, authMat.secretValues);
+      const safeMsg = safe(httpOutcome.message);
+      const elapsedMs = elapsedSinceWriteMs();
+      if (httpOutcome.kind === 'deadline') {
+        // Nothing was sent: the budget ran out while the read was queued.
+        attempts -= 1;
+        return timedOut(
+          `Probe did not converge within overallTimeoutMs (${String(cfg.overallTimeoutMs)}ms): ${safeMsg}`,
+        );
+      }
       if (httpOutcome.kind === 'aborted') {
         recordMilestone({
           attempt: attempts,
@@ -493,28 +630,11 @@ export async function executeReadProbeWithDeadline(options: {
           etag: null,
           lastModified: null,
           detail: safeMsg,
+          ...queueInfo,
         });
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'terminal_error',
-            sloMet: null,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: lastStatus,
-            lastStaleSummary,
-            failureReason: safeMsg,
-            monotonicityEvent: null,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-        };
+        return finish({ outcome: 'terminal_error', sloMet: null, failureReason: safeMsg });
       }
-      if (httpOutcome.kind === 'timeout' && !probe.consistency.stopOnRequestTimeout) {
+      if (httpOutcome.kind === 'timeout' && !cfg.stopOnRequestTimeout) {
         transientCount += 1;
         lastStaleSummary = safeMsg;
         recordMilestone({
@@ -525,51 +645,35 @@ export async function executeReadProbeWithDeadline(options: {
           etag: null,
           lastModified: null,
           detail: safeMsg,
+          ...queueInfo,
         });
       } else {
-        const cls =
-          httpOutcome.kind === 'redirect_blocked'
-            ? 'TERMINAL_REDIRECT_BLOCKED'
-            : httpOutcome.kind === 'safety_blocked'
-              ? 'TERMINAL_SAFETY_BLOCKED'
-              : 'TERMINAL_NETWORK_ERROR';
         recordMilestone({
           attempt: attempts,
           elapsedMs,
           status: null,
-          classification: cls,
+          classification: failureKindToClassification(
+            httpOutcome.kind === 'timeout' ? 'network' : httpOutcome.kind,
+          ),
           etag: null,
           lastModified: null,
           detail: safeMsg,
+          ...queueInfo,
         });
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'terminal_error',
-            sloMet: null,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: lastStatus,
-            lastStaleSummary: safeMsg,
-            failureReason: safeMsg,
-            monotonicityEvent: null,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-        };
+        return finish({
+          outcome: 'terminal_error',
+          sloMet: null,
+          failureReason: safeMsg,
+          lastStaleSummary: safeMsg,
+        });
       }
     } else {
       const res = httpOutcome.response;
       lastStatus = res.status;
+      maxObservedRttMs = Math.max(maxObservedRttMs, nsToMs(res.endNs - res.startNs));
+      if (res.truncated) truncatedResponses += 1;
       recordHeaderTelemetry(res.status, res.headers);
-      if (probe.consistency.useConditionalEtag && res.status !== 304 && res.headers['etag']) {
-        activeIfNoneMatch = res.headers['etag'];
-      }
-      const obsElapsedMs = Math.max(0, nsToMs(res.endNs - writeEndNs));
+      const obsElapsedMs = elapsedSinceWriteMs(res.endNs);
       const classified = classifyProbeResponse({
         probe,
         status: res.status,
@@ -581,6 +685,9 @@ export async function executeReadProbeWithDeadline(options: {
         monotonicState,
         redact,
         secretValues: authMat.secretValues,
+        truncated: res.truncated,
+        maxResponseBytes: policy.safety.maxResponseBytes,
+        conditional: { sentIfNoneMatch, staleEtags },
       });
 
       recordMilestone({
@@ -591,54 +698,32 @@ export async function executeReadProbeWithDeadline(options: {
         etag: res.headers['etag'] ?? null,
         lastModified: res.headers['last-modified'] ?? null,
         detail: classified.detail,
+        ...queueInfo,
+        ...(res.truncated ? { truncated: true } : {}),
       });
 
       if (classified.classification === 'VERSION_REGRESSION') {
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'version_regressed',
-            sloMet: false,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: res.status,
-            lastStaleSummary: classified.staleSummary,
-            failureReason: classified.detail,
-            monotonicityEvent: classified.detail,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-        };
+        return finish({
+          outcome: 'version_regressed',
+          sloMet: false,
+          failureReason: classified.detail,
+          monotonicityEvent: classified.detail,
+          lastObservedStatus: res.status,
+          lastStaleSummary: classified.staleSummary,
+        });
       }
 
       if (classified.terminal) {
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'terminal_error',
-            sloMet: null,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: res.status,
-            lastStaleSummary: classified.staleSummary,
-            failureReason: classified.detail,
-            monotonicityEvent: null,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-        };
+        return finish({
+          outcome: 'terminal_error',
+          sloMet: null,
+          failureReason: classified.detail,
+          lastObservedStatus: res.status,
+          lastStaleSummary: classified.staleSummary,
+        });
       }
 
       if (classified.converged) {
-        // Extract probe variables if configured
         const extractedVars: Record<string, string> = {};
         const extractedTypedVars: Record<string, unknown> = {};
         for (const [varName, selector] of Object.entries(probe.extract ?? {})) {
@@ -655,147 +740,104 @@ export async function executeReadProbeWithDeadline(options: {
           }
         }
 
-        // Post-convergence stability checks (bounded by overallDeadlineNs, never swallow failures/aborts)
-        let extraAttempts = 0;
-        for (let sIdx = 0; sIdx < probe.consistency.stabilityWindowChecks; sIdx += 1) {
-          const remBeforeSleep = nsToMs(overallDeadlineNs - process.hrtime.bigint());
-          if (remBeforeSleep <= 1) {
-            return {
-              result: {
-                probeName: probe.name,
-                outcome: 'timed_out',
-                sloMet: false,
-                convergenceMs: null,
-                attempts: attempts + extraAttempts,
-                transientCount,
-                pollStartedOffsetMs,
-                lastObservedStatus: lastStatus,
-                lastStaleSummary,
-                failureReason: `Post-convergence stability window exceeded overallTimeoutMs (${String(probe.consistency.overallTimeoutMs)}ms).`,
-                monotonicityEvent: null,
-                milestones,
-              },
-              extractedVars: {},
-              extractedTypedVars: {},
-              requestsSent: totalRequestsSent,
-            };
-          }
-          const stabSleepMs = Math.min(
-            probe.consistency.stabilityCheckIntervalMs,
-            remBeforeSleep - 1,
+        // Post-convergence stability window. Each configured check must observe a converged
+        // read. A transient status or request timeout says nothing about the data, so the check
+        // is repeated (spaced by at least pollIntervalMs) until the overall deadline; only a read
+        // that is served but no longer satisfies the assertions counts as a regression.
+        let passedChecks = 0;
+        let nextStabilityWaitMs = cfg.stabilityCheckIntervalMs;
+        let lastInconclusive: string | null = null;
+        const stabilityTimedOut = (): ProbeExecutionOutput =>
+          timedOut(
+            `Post-convergence stability window could not be confirmed within overallTimeoutMs (${String(cfg.overallTimeoutMs)}ms)${lastInconclusive ? `; last check was inconclusive: ${lastInconclusive}` : ''}.`,
           );
-          const slept = await interruptibleSleep(stabSleepMs, abortSignal);
+
+        while (passedChecks < cfg.stabilityWindowChecks) {
+          const checkNo = passedChecks + 1;
+          const remBeforeSleep = remainingBudgetMs();
+          if (remBeforeSleep <= 1) return stabilityTimedOut();
+          const slept = await interruptibleSleep(
+            Math.min(nextStabilityWaitMs, remBeforeSleep - 1),
+            abortSignal,
+          );
           if (!slept) {
-            return {
-              result: {
-                probeName: probe.name,
-                outcome: 'terminal_error',
-                sloMet: null,
-                convergenceMs: null,
-                attempts: attempts + extraAttempts,
-                transientCount,
-                pollStartedOffsetMs,
-                lastObservedStatus: lastStatus,
-                lastStaleSummary,
-                failureReason: 'Execution cancelled during stability window check.',
-                monotonicityEvent: null,
-                milestones,
-              },
-              extractedVars: {},
-              extractedTypedVars: {},
-              requestsSent: totalRequestsSent,
-            };
+            return finish({
+              outcome: 'terminal_error',
+              sloMet: null,
+              failureReason: 'Execution cancelled during stability window check.',
+            });
+          }
+          if (remainingBudgetMs() <= 1) return stabilityTimedOut();
+
+          const stabAuthFailure = await refreshAuth();
+          if (stabAuthFailure !== null) {
+            return finish({
+              outcome: 'terminal_error',
+              sloMet: null,
+              failureReason: `Post-convergence stability check #${String(checkNo)} failed (${stabAuthFailure}).`,
+            });
           }
 
-          const remBeforeReq = nsToMs(overallDeadlineNs - process.hrtime.bigint());
-          if (remBeforeReq <= 1) {
-            return {
-              result: {
-                probeName: probe.name,
-                outcome: 'timed_out',
-                sloMet: false,
-                convergenceMs: null,
-                attempts: attempts + extraAttempts,
-                transientCount,
-                pollStartedOffsetMs,
-                lastObservedStatus: lastStatus,
-                lastStaleSummary,
-                failureReason: `Post-convergence stability window exceeded overallTimeoutMs (${String(probe.consistency.overallTimeoutMs)}ms).`,
-                monotonicityEvent: null,
-                milestones,
-              },
-              extractedVars: {},
-              extractedTypedVars: {},
-              requestsSent: totalRequestsSent,
-            };
-          }
-
-          extraAttempts += 1;
-          await authMat.refreshIfExpired?.();
-          if (authMat.headers['authorization']) {
-            reqHeaders['authorization'] = authMat.headers['authorization'];
-          }
-
+          attempts += 1;
           const stabOutcome = await executeSafeHttpOnce({
             initialUrl: targetUrl,
             method: probe.method,
             initialHeaders: reqHeaders,
             ...(bodyStr !== undefined ? { initialBody: bodyStr } : {}),
-            timeoutMs: Math.min(probe.consistency.requestTimeoutMs, remBeforeReq),
+            requestTimeoutMs: cfg.requestTimeoutMs,
+            deadlineNs: overallDeadlineNs,
             policy,
             tlsOptions,
             ...(limiter ? { limiter } : {}),
             ...(budget ? { budget } : {}),
             ...(abortSignal ? { abortSignal } : {}),
+            verifyAddress,
           });
           totalRequestsSent += stabOutcome.requestsSent;
-          const stabElapsedMs = Math.max(0, nsToMs(process.hrtime.bigint() - writeEndNs));
+          queueWaitMsTotal += stabOutcome.queueWaitMs;
+          const inconclusiveWaitMs = Math.max(cfg.pollIntervalMs, cfg.stabilityCheckIntervalMs);
 
           if (!stabOutcome.ok) {
-            const safeStabErr = formatSafeSummary(
-              stabOutcome.message,
-              redact,
-              authMat.secretValues,
-            );
+            const safeStabErr = safe(stabOutcome.message);
+            if (stabOutcome.kind === 'deadline') {
+              attempts -= 1;
+              lastInconclusive = safeStabErr;
+              return stabilityTimedOut();
+            }
+            const isTransientTimeout = stabOutcome.kind === 'timeout' && !cfg.stopOnRequestTimeout;
             recordMilestone({
-              attempt: attempts + extraAttempts,
-              elapsedMs: stabElapsedMs,
+              attempt: attempts,
+              elapsedMs: elapsedSinceWriteMs(),
               status: null,
-              classification:
-                stabOutcome.kind === 'timeout'
-                  ? 'TRANSIENT_REQ_TIMEOUT'
-                  : stabOutcome.kind === 'redirect_blocked'
-                    ? 'TERMINAL_REDIRECT_BLOCKED'
-                    : stabOutcome.kind === 'safety_blocked'
-                      ? 'TERMINAL_SAFETY_BLOCKED'
-                      : 'TERMINAL_NETWORK_ERROR',
+              classification: isTransientTimeout
+                ? 'TRANSIENT_REQ_TIMEOUT'
+                : failureKindToClassification(
+                    stabOutcome.kind === 'timeout' ? 'network' : stabOutcome.kind,
+                  ),
               etag: null,
               lastModified: null,
-              detail: `Stability check #${String(sIdx + 1)} failed: ${safeStabErr}`,
+              detail: `Stability check #${String(checkNo)} failed: ${safeStabErr}`,
             });
-            return {
-              result: {
-                probeName: probe.name,
-                outcome: stabOutcome.kind === 'timeout' ? 'timed_out' : 'terminal_error',
-                sloMet: stabOutcome.kind === 'timeout' ? false : null,
-                convergenceMs: null,
-                attempts: attempts + extraAttempts,
-                transientCount,
-                pollStartedOffsetMs,
-                lastObservedStatus: lastStatus,
-                lastStaleSummary: safeStabErr,
-                failureReason: `Post-convergence stability check #${String(sIdx + 1)} failed (${safeStabErr}).`,
-                monotonicityEvent: null,
-                milestones,
-              },
-              extractedVars: {},
-              extractedTypedVars: {},
-              requestsSent: totalRequestsSent,
-            };
+            if (isTransientTimeout) {
+              transientCount += 1;
+              lastInconclusive = safeStabErr;
+              nextStabilityWaitMs = inconclusiveWaitMs;
+              continue;
+            }
+            return finish({
+              outcome: 'terminal_error',
+              sloMet: null,
+              failureReason:
+                stabOutcome.kind === 'aborted'
+                  ? 'Execution cancelled during stability window check.'
+                  : `Post-convergence stability check #${String(checkNo)} failed (${safeStabErr}).`,
+              lastStaleSummary: safeStabErr,
+            });
           }
 
           const stabRes = stabOutcome.response;
           lastStatus = stabRes.status;
+          if (stabRes.truncated) truncatedResponses += 1;
           recordHeaderTelemetry(stabRes.status, stabRes.headers);
           const stabClass = classifyProbeResponse({
             probe,
@@ -808,142 +850,115 @@ export async function executeReadProbeWithDeadline(options: {
             monotonicState,
             redact,
             secretValues: authMat.secretValues,
+            truncated: stabRes.truncated,
+            maxResponseBytes: policy.safety.maxResponseBytes,
           });
           recordMilestone({
-            attempt: attempts + extraAttempts,
-            elapsedMs: Math.max(0, nsToMs(stabRes.endNs - writeEndNs)),
+            attempt: attempts,
+            elapsedMs: elapsedSinceWriteMs(stabRes.endNs),
             status: stabRes.status,
             classification: stabClass.classification,
             etag: stabRes.headers['etag'] ?? null,
             lastModified: stabRes.headers['last-modified'] ?? null,
             detail: stabClass.detail,
+            ...(stabRes.truncated ? { truncated: true } : {}),
           });
-          if (!stabClass.converged) {
-            const eventMsg =
-              stabClass.classification === 'VERSION_REGRESSION'
-                ? stabClass.detail
-                : `Post-convergence stability check #${String(sIdx + 1)} reverted (${stabClass.detail}).`;
-            return {
-              result: {
-                probeName: probe.name,
-                outcome: 'version_regressed',
-                sloMet: false,
-                convergenceMs: null,
-                attempts: attempts + extraAttempts,
-                transientCount,
-                pollStartedOffsetMs,
-                lastObservedStatus: stabRes.status,
-                lastStaleSummary: stabClass.staleSummary,
-                failureReason: eventMsg,
-                monotonicityEvent: eventMsg,
-                milestones,
-              },
-              extractedVars: {},
-              extractedTypedVars: {},
-              requestsSent: totalRequestsSent,
-            };
+
+          if (stabClass.converged) {
+            passedChecks += 1;
+            nextStabilityWaitMs = cfg.stabilityCheckIntervalMs;
+            continue;
           }
+          if (stabClass.classification === 'VERSION_REGRESSION') {
+            return finish({
+              outcome: 'version_regressed',
+              sloMet: false,
+              failureReason: stabClass.detail,
+              monotonicityEvent: stabClass.detail,
+              lastStaleSummary: stabClass.staleSummary,
+            });
+          }
+          if (stabClass.terminal) {
+            return finish({
+              outcome: 'terminal_error',
+              sloMet: null,
+              failureReason: `Post-convergence stability check #${String(checkNo)} failed (${stabClass.detail}).`,
+              lastStaleSummary: stabClass.staleSummary,
+            });
+          }
+          if (stabClass.classification === 'TRANSIENT_STATUS') {
+            // Declared-transient status (e.g. 503/429): inconclusive, not a data regression.
+            transientCount += 1;
+            lastInconclusive = stabClass.detail;
+            nextStabilityWaitMs = inconclusiveWaitMs;
+            if (cfg.honorRetryAfter) {
+              const raMs = parseRetryAfterMs(stabRes.headers['retry-after']);
+              if (raMs !== null && raMs > nextStabilityWaitMs) nextStabilityWaitMs = raMs;
+            }
+            continue;
+          }
+          // Served with the expected status but the assertions no longer hold: the data reverted.
+          const eventMsg = `Post-convergence stability check #${String(checkNo)} reverted (${stabClass.detail}).`;
+          return finish({
+            outcome: 'version_regressed',
+            sloMet: false,
+            failureReason: eventMsg,
+            monotonicityEvent: eventMsg,
+            lastStaleSummary: stabClass.staleSummary,
+          });
         }
 
-        const sloMet = obsElapsedMs <= probe.consistency.maxStalenessMs;
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: sloMet ? 'converged_within_slo' : 'converged_slo_breached',
-            sloMet,
-            convergenceMs: obsElapsedMs,
-            attempts: attempts + extraAttempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: res.status,
-            lastStaleSummary,
-            failureReason: sloMet
-              ? null
-              : `Converged at ${obsElapsedMs.toFixed(2)}ms, breaching maxStalenessMs (${String(probe.consistency.maxStalenessMs)}ms).`,
-            monotonicityEvent: null,
-            milestones,
-          },
+        const sloMet = obsElapsedMs <= cfg.maxStalenessMs;
+        return finish({
+          outcome: sloMet ? 'converged_within_slo' : 'converged_slo_breached',
+          sloMet,
+          convergenceMs: obsElapsedMs,
+          failureReason: sloMet
+            ? null
+            : `Converged at ${obsElapsedMs.toFixed(2)}ms, breaching maxStalenessMs (${String(cfg.maxStalenessMs)}ms).`,
+          lastObservedStatus: res.status,
           extractedVars,
           extractedTypedVars,
-          requestsSent: totalRequestsSent,
-          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
-        };
+        });
       }
 
-      // Stale / transient observation
+      // Stale / transient observation.
       transientCount += 1;
       lastStaleSummary = classified.staleSummary;
-
-      let waitMs = currentIntervalMs;
-      if (probe.consistency.honorRetryAfter) {
-        const raMs = parseRetryAfterMs(res.headers['retry-after']);
-        if (raMs !== null && raMs > waitMs) {
-          waitMs = raMs;
-        }
+      lastNonConvergedElapsedMs = elapsedSinceWriteMs(res.startNs);
+      const observedEtag = res.headers['etag'];
+      if (res.status !== 304 && observedEtag) {
+        staleEtags.add(normalizeEtag(observedEtag));
+        if (cfg.useConditionalEtag) activeIfNoneMatch = observedEtag;
       }
-      const remAfterMs = nsToMs(overallDeadlineNs - process.hrtime.bigint());
-      if (remAfterMs <= waitMs || remAfterMs <= 1) {
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'timed_out',
-            sloMet: false,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: lastStatus,
-            lastStaleSummary,
-            failureReason: `Probe did not converge within overallTimeoutMs (${String(probe.consistency.overallTimeoutMs)}ms).`,
-            monotonicityEvent: null,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
-        };
+      if (cfg.honorRetryAfter) {
+        retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
       }
-      const maxCap = probe.consistency.maxPollIntervalMs ?? 60_000;
-      currentIntervalMs = Math.min(
-        maxCap,
-        Math.round(currentIntervalMs * probe.consistency.backoffFactor),
-      );
-      const slept = await interruptibleSleep(waitMs, abortSignal);
-      if (!slept) continue;
     }
 
-    if (!httpOutcome.ok) {
-      const remAfterMs = nsToMs(overallDeadlineNs - process.hrtime.bigint());
-      const maxCap = probe.consistency.maxPollIntervalMs ?? 60_000;
-      const waitMs = currentIntervalMs;
-      currentIntervalMs = Math.min(
-        maxCap,
-        Math.round(currentIntervalMs * probe.consistency.backoffFactor),
-      );
-      if (remAfterMs <= waitMs || remAfterMs <= 1) {
-        return {
-          result: {
-            probeName: probe.name,
-            outcome: 'timed_out',
-            sloMet: false,
-            convergenceMs: null,
-            attempts,
-            transientCount,
-            pollStartedOffsetMs,
-            lastObservedStatus: lastStatus,
-            lastStaleSummary,
-            failureReason: `Probe did not converge within overallTimeoutMs (${String(probe.consistency.overallTimeoutMs)}ms).`,
-            monotonicityEvent: null,
-            milestones,
-          },
-          extractedVars: {},
-          extractedTypedVars: {},
-          requestsSent: totalRequestsSent,
-          ...(hasObservedCacheTelemetry() ? { cacheStats } : {}),
-        };
-      }
-      await interruptibleSleep(waitMs, abortSignal);
+    // Schedule the next read. The interval (or a longer Retry-After) is clamped so that one last
+    // read is always dispatched shortly before the overall deadline instead of giving up early.
+    if (finalReadDone) {
+      return timedOut();
     }
+    const remainingMs = remainingBudgetMs();
+    if (remainingMs <= 1) {
+      return timedOut();
+    }
+    let waitMs = currentIntervalMs;
+    if (retryAfterMs !== null && retryAfterMs > waitMs) {
+      waitMs = retryAfterMs;
+    }
+    const latestStartMs =
+      remainingMs - computeFinalReadReserveMs(maxObservedRttMs, cfg.requestTimeoutMs, remainingMs);
+    if (waitMs >= latestStartMs) {
+      waitMs = Math.max(0, latestStartMs);
+      finalReadDone = true;
+    }
+    currentIntervalMs = Math.min(
+      cfg.maxPollIntervalMs ?? 60_000,
+      Math.round(currentIntervalMs * cfg.backoffFactor),
+    );
+    await interruptibleSleep(waitMs, abortSignal);
   }
 }

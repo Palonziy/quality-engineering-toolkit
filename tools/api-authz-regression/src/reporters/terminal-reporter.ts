@@ -36,6 +36,9 @@ function createPalette(useColor: boolean): Palette {
   };
 }
 
+/** Every policy- or server-derived string is stripped of control/escape bytes before printing. */
+const t = (value: string): string => sanitizeDisplayText(value);
+
 function row(label: string, val: string, width = 32): string {
   return `${label.padEnd(width, ' ')}${val}`;
 }
@@ -54,7 +57,7 @@ export function renderTerminalReport(
     lines.push(palette.bold('API AUTHORIZATION REGRESSION TESTER'));
     lines.push(
       palette.dim(
-        `Target: ${report.target.baseUrl} (${report.target.environment}) | Schema v${report.schemaVersion}`,
+        `Target: ${t(report.target.baseUrl)} (${report.target.environment}) | Schema v${report.schemaVersion}`,
       ),
     );
     lines.push('');
@@ -112,10 +115,10 @@ export function renderTerminalReport(
           ? palette.red(r.failureType ?? 'FAIL')
           : palette.yellow(r.failureType ?? 'ERROR');
       lines.push(
-        `- [${badge}] ${r.actorId} -> ${r.method} ${r.resolvedPath} (expected ${r.expectedDecision} [${r.expectedStatus.join(',')}], got ${r.actualStatus !== null ? String(r.actualStatus) : 'n/a'})`,
+        `- [${badge}] ${t(r.actorId)} -> ${r.method} ${t(r.resolvedPath)} (expected ${r.expectedDecision} [${r.expectedStatus.join(',')}], got ${r.actualStatus !== null ? String(r.actualStatus) : 'n/a'})`,
       );
-      lines.push(`  Reason: ${r.reason}`);
-      lines.push(`  Repro:  ${sanitizeDisplayText(r.reproductionHint)}`);
+      lines.push(`  Reason: ${t(r.reason)}`);
+      lines.push(`  Repro:  ${t(r.reproductionHint)}`);
     }
     if (omittedCount > 0) {
       lines.push(palette.dim(`... and ${String(omittedCount)} more issue(s).`));
@@ -129,7 +132,7 @@ export function renderTerminalReport(
     lines.push(div);
     for (const op of visible) {
       lines.push(
-        `- ${op.method} ${op.pathTemplate}${op.operationId ? ` (${op.operationId})` : ''}`,
+        `- ${t(op.method)} ${t(op.pathTemplate)}${op.operationId ? ` (${t(op.operationId)})` : ''}`,
       );
     }
     if (omittedCount > 0) {
@@ -142,7 +145,7 @@ export function renderTerminalReport(
     lines.push(palette.yellow(palette.bold('Warnings')));
     lines.push(div);
     for (const w of report.warnings) {
-      lines.push(`- ${w}`);
+      lines.push(`- ${t(w)}`);
     }
     lines.push('');
   }
@@ -152,7 +155,7 @@ export function renderTerminalReport(
     lines.push(div);
     for (const c of report.qualityGate.checks) {
       const tag = c.passed ? palette.green('PASS') : palette.red('FAIL');
-      lines.push(`[${tag}] ${c.message}`);
+      lines.push(`[${tag}] ${t(c.message)}`);
     }
     lines.push('');
   }
@@ -185,7 +188,7 @@ export function renderPlanTerminal(
   const { visible, omittedCount } = sliceForDisplay(cases, maxDisplay);
   for (const c of visible) {
     lines.push(
-      `- ${c.actorId} | ${c.method} ${c.resolvedPath} | ${c.expectedDecision} [${c.expectedStatus.join(',')}] | ${c.inferredCategory}`,
+      `- ${t(c.actorId)} | ${c.method} ${t(c.resolvedPath)} | ${c.expectedDecision} [${c.expectedStatus.join(',')}] | ${c.inferredCategory}`,
     );
   }
   if (omittedCount > 0) {
@@ -195,7 +198,7 @@ export function renderPlanTerminal(
     lines.push('');
     lines.push(palette.yellow('Warnings:'));
     for (const w of warnings) {
-      lines.push(`- ${w}`);
+      lines.push(`- ${t(w)}`);
     }
   }
   return `${lines.join('\n')}\n`;

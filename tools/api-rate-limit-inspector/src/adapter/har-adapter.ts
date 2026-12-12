@@ -1,9 +1,10 @@
-import { formatSafeErrorSummary, sanitizeDisplayText } from '../domain/redaction.js';
+import { formatSafeErrorSummary, sanitizeLabel } from '../domain/redaction.js';
 import type {
   NormalizedExecution,
   NormalizedExecutionReport,
   TimingPrecision,
 } from '../domain/types.js';
+import { checkRecognisedEntries, createEntryWarningCollector } from './adapter-diagnostics.js';
 import { HarEntrySchema, validateHarJsonReport } from './har-schema.js';
 import {
   buildEndpointKey,
@@ -23,13 +24,15 @@ export function adaptHarJsonReport(
   const pageTitles = new Map<string, string>();
   for (const page of validated.log.pages ?? []) {
     const title = typeof page.title === 'string' && page.title.trim() ? page.title : page.id;
-    pageTitles.set(sanitizeDisplayText(page.id), sanitizeDisplayText(title));
+    pageTitles.set(sanitizeLabel(page.id, redact), sanitizeLabel(title, redact));
   }
 
   const creatorName = validated.log.creator?.name?.trim();
-  const collectionName = creatorName ? `HAR: ${sanitizeDisplayText(creatorName)}` : 'HAR Archive';
+  const collectionName = creatorName ? `HAR: ${sanitizeLabel(creatorName, redact)}` : 'HAR Archive';
 
   const executions: NormalizedExecution[] = [];
+  const entryWarnings = createEntryWarningCollector();
+  let unrecognisedCount = 0;
   let incompleteRecordCount = 0;
   let perRequestTimestampsCount = 0;
   let minStartMs = Number.POSITIVE_INFINITY;
@@ -39,17 +42,18 @@ export function adaptHarJsonReport(
     const parsedEntry = HarEntrySchema.safeParse(validated.log.entries[i]);
     if (!parsedEntry.success) {
       incompleteRecordCount += 1;
-      warnings.push(
+      unrecognisedCount += 1;
+      entryWarnings.add(
         `HAR entry #${String(i)} had invalid structure and was skipped (${parsedEntry.error.issues[0]?.message ?? 'schema mismatch'}).`,
       );
       continue;
     }
 
     const entry = parsedEntry.data;
-    const parsedUrl = normalizeUrlInput(entry.request?.url);
+    const parsedUrl = normalizeUrlInput(entry.request?.url, { redact });
     const method = normalizeMethod(entry.request?.method);
 
-    const pageref = typeof entry.pageref === 'string' ? sanitizeDisplayText(entry.pageref) : '';
+    const pageref = typeof entry.pageref === 'string' ? sanitizeLabel(entry.pageref, redact) : '';
     const pageTitle = pageref ? (pageTitles.get(pageref) ?? pageref) : '';
     const folderPath = pageTitle ? [pageTitle] : [];
     const folderLabel = folderPath.length > 0 ? folderPath.join(' > ') : '<collection-root>';
@@ -59,7 +63,7 @@ export function adaptHarJsonReport(
       typeof rawStatus === 'number' && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null;
     const statusText =
       typeof entry.response?.statusText === 'string' && entry.response.statusText.trim()
-        ? sanitizeDisplayText(entry.response.statusText)
+        ? sanitizeLabel(entry.response.statusText, redact)
         : undefined;
 
     const responseTimeMs =
@@ -91,6 +95,13 @@ export function adaptHarJsonReport(
       redact,
     );
 
+    if (statusCode === null && !transportError) {
+      incompleteRecordCount += 1;
+      if (!parsedUrl.rawPathForAttribution) {
+        unrecognisedCount += 1;
+      }
+    }
+
     const endpointKey = buildEndpointKey(method, parsedUrl.host, parsedUrl.normalizedPath);
     const requestName = parsedUrl.normalizedPath || '/';
     const itemId = `har::${folderLabel}::${endpointKey}`;
@@ -99,6 +110,7 @@ export function adaptHarJsonReport(
       executionIndex: executions.length,
       iteration: 0,
       cursorPosition: i,
+      sourceIndex: i,
       itemId,
       reportedMissingItemId: false,
       requestName,
@@ -128,6 +140,16 @@ export function adaptHarJsonReport(
 
     executions.push(normExec);
   }
+
+  warnings.push(...entryWarnings.toWarnings());
+  checkRecognisedEntries({
+    formatLabel: 'HAR',
+    entryLabel: 'log.entries items',
+    totalEntries: validated.log.entries.length,
+    unrecognisedEntries: unrecognisedCount,
+    hint: 'Expected standard HAR 1.2 entries with "request" and "response" objects.',
+    warnings,
+  });
 
   const timingPrecision: TimingPrecision =
     executions.length === 0

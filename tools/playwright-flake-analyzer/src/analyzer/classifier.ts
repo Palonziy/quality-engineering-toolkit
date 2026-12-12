@@ -100,7 +100,7 @@ function classifyAttempts(testCase: NormalizedTestCase): ClassificationDecision 
   }
 
   if (expectedStatus === 'passed') {
-    if (passedCount > 0 && (failedOrTimedOutCount > 0 || interruptedCount > 0)) {
+    if (passedCount > 0 && failedOrTimedOutCount > 0) {
       return {
         outcome: 'flaky',
         subStatus: 'passed_after_retry',
@@ -114,14 +114,21 @@ function classifyAttempts(testCase: NormalizedTestCase): ClassificationDecision 
       };
     }
 
-    if (passedCount > 0 && failedOrTimedOutCount === 0 && interruptedCount === 0) {
+    // Playwright ignores interrupted attempts when it computes a test outcome, so an
+    // interrupted attempt followed by a pass is an expected pass, not a flake.
+    if (passedCount > 0 && failedOrTimedOutCount === 0) {
       return {
         outcome: 'passed',
         subStatus: 'first_attempt_passed',
         classificationBasis: 'attempts',
-        ...(passedCount > 1
-          ? { diagnosticNote: 'Multiple passing attempts recorded without failures.' }
-          : {}),
+        ...(interruptedCount > 0
+          ? {
+              diagnosticNote:
+                'An interrupted attempt was followed by a passing attempt; interrupted attempts are ignored, matching Playwright.',
+            }
+          : passedCount > 1
+            ? { diagnosticNote: 'Multiple passing attempts recorded without failures.' }
+            : {}),
       };
     }
 

@@ -2,6 +2,18 @@ import { CliUsageError } from '../domain/errors.js';
 
 const ENV_PLACEHOLDER_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
+/** Own-property lookup: names such as "constructor" or "__proto__" never resolve. */
+export function readOwnEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  if (!Object.hasOwn(env, name)) {
+    return undefined;
+  }
+  const value = env[name];
+  return typeof value === 'string' ? value : undefined;
+}
+
 export interface EnvResolutionContext {
   env: Record<string, string | undefined>;
   missingVars: Set<string>;
@@ -14,11 +26,14 @@ export function resolveEnvPlaceholders(
   deferredVars?: ReadonlySet<string>,
 ): string {
   return rawValue.replace(ENV_PLACEHOLDER_REGEX, (full, varName: string) => {
-    const val = ctx.env[varName];
+    // Variables the policy declares itself (built-ins, variables.*, extract keys) always win
+    // over the process environment: an ambient env var such as USER or PATH must never be
+    // able to replace a per-trial value.
+    if (deferredVars?.has(varName)) {
+      return full;
+    }
+    const val = readOwnEnv(ctx.env, varName);
     if (val === undefined || val.trim() === '') {
-      if (deferredVars?.has(varName)) {
-        return full;
-      }
       ctx.missingVars.add(varName);
       return '';
     }
@@ -39,7 +54,7 @@ export function requireEnvVarValue(
       `Invalid environment variable identifier "${envVarName}". Provide an env var name (e.g., API_TOKEN), not a literal token.`,
     );
   }
-  const value = env[trimmed];
+  const value = readOwnEnv(env, trimmed);
   if (value === undefined || value.trim().length === 0) {
     throw new CliUsageError(`Required environment variable "${trimmed}" is missing or empty.`);
   }

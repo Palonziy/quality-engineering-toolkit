@@ -1,6 +1,6 @@
 {
   "name": "playwright-flake-analyzer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Analyze Playwright JSON execution reports to detect flaky tests hidden by retries, separate persistent failures, calculate reliability metrics, and enforce CI quality gates.",
   "keywords": [
     "playwright",
@@ -28,8 +28,10 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "pw-flake": "./dist/cli/bin.js"
@@ -52,7 +54,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "verify": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "commander": "^15.1.0",

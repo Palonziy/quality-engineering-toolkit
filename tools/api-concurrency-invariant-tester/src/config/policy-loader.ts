@@ -22,7 +22,7 @@ import {
 } from '../input/file-reader.js';
 import { looksLikeLiteralSecret, SENSITIVE_HEADER_NAMES } from '../security/redaction.js';
 import { isProductionHostname } from '../security/safety-guards.js';
-import { resolveEnvPlaceholders, type EnvResolutionContext } from './env-resolver.js';
+import { readOwnEnv, resolveEnvPlaceholders, type EnvResolutionContext } from './env-resolver.js';
 import {
   AllowedEnvironmentSchema,
   RawRacePolicySchema,
@@ -89,7 +89,7 @@ function resolveExtendsLayers(
   for (const extPath of extList) {
     const resolvedEnvPath = extPath.replace(
       /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
-      (_m, k: string) => env[k] ?? '',
+      (_m, k: string) => readOwnEnv(env, k) ?? '',
     );
     let containedExt: string;
     try {
@@ -156,7 +156,11 @@ function applyDefaultsToMergedLayer(merged: Record<string, unknown>): Record<str
   return out;
 }
 
-function assertNotProductionEnvironment(rawEnv: string, baseUrl: string): void {
+function assertNotProductionEnvironment(
+  rawEnv: string,
+  baseUrl: string,
+  nonProductionHosts: ReadonlyArray<string>,
+): void {
   const envLower = rawEnv.trim().toLowerCase();
   if (/^prod(?:uction)?(?:[-_].*)?$/.test(envLower)) {
     throw new CliUsageError(
@@ -175,9 +179,9 @@ function assertNotProductionEnvironment(rawEnv: string, baseUrl: string): void {
   } catch {
     throw new CliUsageError(`Invalid target.baseUrl "${baseUrl}". Expected valid http(s) URL.`);
   }
-  if (isProductionHostname(parsedHost)) {
+  if (isProductionHostname(parsedHost, nonProductionHosts)) {
     throw new CliUsageError(
-      `Safety refusal: hostname "${parsedHost}" matches production naming pattern.`,
+      `Safety refusal: hostname "${parsedHost}" matches production naming pattern. If this host is not production, list it under safety.nonProductionHosts.`,
     );
   }
 }
@@ -401,6 +405,10 @@ export function parseRacePolicyContent(
     resolveEnvPlaceholders(h, envCtx).trim().toLowerCase(),
   );
 
+  const nonProductionHosts = (raw.safety.nonProductionHosts ?? []).map((h) =>
+    resolveEnvPlaceholders(h, envCtx).trim().toLowerCase(),
+  );
+
   const cleanAuth: Record<string, AuthConfig> = {};
   for (const [authName, rawAuth] of Object.entries(raw.auth)) {
     if (rawAuth.type === 'oauth2ClientCredentials') {
@@ -611,7 +619,8 @@ export function parseRacePolicyContent(
 
   const requiredEnvVars = collectAuthEnvVars(cleanAuth);
   for (const v of requiredEnvVars) {
-    if (env[v] === undefined || env[v].trim() === '') {
+    const value = readOwnEnv(env, v);
+    if (value === undefined || value.trim() === '') {
       envCtx.missingVars.add(v);
     }
   }
@@ -621,7 +630,7 @@ export function parseRacePolicyContent(
     );
   }
 
-  assertNotProductionEnvironment(raw.target.environment, resolvedBaseUrl);
+  assertNotProductionEnvironment(raw.target.environment, resolvedBaseUrl, nonProductionHosts);
 
   const resolveSafeTlsPath = (
     rawTlsPath: string | undefined,
@@ -659,6 +668,7 @@ export function parseRacePolicyContent(
       maxWorkers: raw.safety.maxWorkers,
       maxTotalRequests: raw.safety.maxTotalRequests,
       maxResponseBytes: raw.safety.maxResponseBytes,
+      ...(nonProductionHosts.length > 0 ? { nonProductionHosts } : {}),
       ...(raw.safety.tls !== undefined
         ? {
             tls: {
@@ -676,7 +686,14 @@ export function parseRacePolicyContent(
     scenario: {
       id: raw.scenario.id,
       ...(raw.scenario.description !== undefined ? { description: raw.scenario.description } : {}),
-      concurrency: raw.scenario.concurrency,
+      concurrency: {
+        ...raw.scenario.concurrency,
+        // The barrier deadline is separate from the request timeout: a participant that
+        // cannot be staged is reported as such instead of consuming the request timeout.
+        barrierTimeoutMs:
+          raw.scenario.concurrency.barrierTimeoutMs ??
+          Math.min(5000, raw.scenario.concurrency.requestTimeoutMs),
+      },
       ...(cleanSetup.length > 0 ? { setup: cleanSetup } : {}),
       ...(cleanInitialState !== undefined ? { initialState: cleanInitialState } : {}),
       operation: cleanOperation,

@@ -17,12 +17,15 @@ Please open issues and pull requests here rather than in downstream mirror repos
      ```bash
      npm ci
      npm run verify
+     npm run test:coverage
      ```
    - Rust tools (`tools/test-artifact-privacy-guard`):
      ```bash
      cargo fmt --all -- --check
-     cargo clippy --workspace --all-targets -- -D warnings
-     cargo test --workspace --all-targets
+     cargo clippy --workspace --all-targets --locked -- -D warnings
+     cargo test --workspace --all-targets --locked
      ```
 4. Follow [Engineering Standards](docs/engineering-standards/standards.md).
-5. Use clear, conventional commit messages (e.g., `feat(tool-name): ...`, `fix(tool-name): ...`).
+5. Use clear, conventional commit messages (e.g., `feat(tool-name): ...`, `fix(tool-name): ...`), one tool per commit so each product's `git subtree split` history stays self-contained.
+6. Every bug fix ships with a regression test that fails without the fix, and every behavior change updates the tool's `README.md` and `CHANGELOG.md`.
+7. Pin any GitHub Action you add to a full commit SHA with the version in a trailing comment.

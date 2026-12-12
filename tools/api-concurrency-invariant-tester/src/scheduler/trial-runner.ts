@@ -12,7 +12,7 @@ import type {
   TrialVerdict,
 } from '../domain/types.js';
 import { buildRaceReport } from '../metrics/stats-aggregator.js';
-import { formatSafeSummary } from '../security/redaction.js';
+import { formatSafeSummary, redactExtractedValues } from '../security/redaction.js';
 import {
   assertPolicySafetyPreFlight,
   verifyTargetAddressPreConnect,
@@ -29,17 +29,23 @@ import {
   resolveHttpSpecMaterial,
   type ExecutedRequestContext,
 } from '../verifier/state-fetcher.js';
-import { ReleaseBarrier, RequestBudget } from './barrier.js';
+import { RequestBudget } from './barrier.js';
+import { executePrewarmedBarrierBatch } from './barrier-prewarm.js';
+import {
+  computeReleaseSpreadMs,
+  emptyDispatchResult,
+  type BatchDispatchOutcome,
+  type BatchHttpRequestItem,
+} from './batch-types.js';
 import {
   createPinnedLookup,
   dispatchPinnedHttpRequest,
   getSniServername,
   loadTlsRequestOptions,
-  type HttpDispatchResult,
   type LoadedTlsOptions,
 } from './http1-client.js';
 import { executeHttp1LastByteBatch } from './http1-last-byte.js';
-import { executeHttp2SinglePacketBatch, type BatchHttpRequestItem } from './http2-single-packet.js';
+import { executeHttp2SinglePacketBatch } from './http2-single-packet.js';
 
 export interface RunRaceOptions {
   allowWrites?: boolean;
@@ -268,6 +274,33 @@ async function runSingleTrial(params: {
 
   const operations: OperationRecord[] = [];
   const iterationSkews: number[] = [];
+  const releaseSpreads: number[] = [];
+  const trialWarnings: string[] = [];
+  let barrierStatus: NonNullable<TrialRecord['barrierStatus']> =
+    concurrency.releaseMode === 'barrier' && !concurrency.synchronizedStart ? 'disabled' : 'formed';
+  let barrierNote: string | undefined;
+  let extractedRedacted = false;
+  // Extracted values feed the invariants raw; before a trial record leaves this function
+  // they are masked so response-derived secrets never reach a report file.
+  const redactRecords = (
+    initial?: { extracted: Record<string, unknown> },
+    final?: { extracted: Record<string, unknown> },
+  ): void => {
+    if (extractedRedacted) {
+      return;
+    }
+    extractedRedacted = true;
+    const secrets = Array.from(secretSet);
+    for (const op of operations) {
+      op.extracted = redactExtractedValues(op.extracted, secrets);
+    }
+    if (initial) {
+      initial.extracted = redactExtractedValues(initial.extracted, secrets);
+    }
+    if (final) {
+      final.extracted = redactExtractedValues(final.extracted, secrets);
+    }
+  };
 
   try {
     const setupRes = await executeSetupSteps(policy.scenario.setup, ctx);
@@ -297,6 +330,7 @@ async function runSingleTrial(params: {
 
     if (!initialCheck.snapshot.passed) {
       cleanupStatus = await executeCleanupStep(policy.scenario.cleanup, ctx);
+      redactRecords(initialCheck.snapshot);
       return {
         trialIndex,
         trialId,
@@ -304,6 +338,7 @@ async function runSingleTrial(params: {
         durationMs: Math.round((performance.now() - trialStartMs) * 100) / 100,
         releaseMode: concurrency.releaseMode,
         clientStartSkewMs: 0,
+        clientReleaseSpreadMs: null,
         preconditionStatus,
         initialState: initialCheck.snapshot,
         operations,
@@ -331,40 +366,37 @@ async function runSingleTrial(params: {
 
       ctx.budget.consume(prepared.length);
 
-      let dispatches: HttpDispatchResult[];
+      const batchItems = prepared.map((p) => p.item);
+      const batchOptions = {
+        safety: policy.safety,
+        environment: policy.target.environment,
+        tlsOptions,
+        signal: trialAbort.signal,
+        barrierTimeoutMs: concurrency.barrierTimeoutMs,
+        pinnedAddress: pinnedTarget,
+      };
+      let outcome: BatchDispatchOutcome;
       if (concurrency.releaseMode === 'http2-single-packet') {
-        dispatches = await executeHttp2SinglePacketBatch(
-          prepared.map((p) => p.item),
-          {
-            safety: policy.safety,
-            environment: policy.target.environment,
-            tlsOptions,
-            signal: trialAbort.signal,
-          },
-        );
+        outcome = await executeHttp2SinglePacketBatch(batchItems, batchOptions);
       } else if (concurrency.releaseMode === 'http1-last-byte') {
-        dispatches = await executeHttp1LastByteBatch(
-          prepared.map((p) => p.item),
-          {
-            safety: policy.safety,
-            environment: policy.target.environment,
-            tlsOptions,
-            signal: trialAbort.signal,
-          },
-        );
+        outcome = await executeHttp1LastByteBatch(batchItems, batchOptions);
+      } else if (concurrency.synchronizedStart) {
+        outcome = await executePrewarmedBarrierBatch(batchItems, {
+          ...batchOptions,
+          budget: ctx.budget,
+        });
       } else {
-        const barrier = new ReleaseBarrier(prepared.length);
-        dispatches = await Promise.all(
-          prepared.map(async (p) => {
-            if (concurrency.synchronizedStart) {
-              await barrier.arriveAndWait(trialAbort.signal);
-            }
-            return dispatchPinnedHttpRequest({
-              url: p.item.url,
-              method: p.item.method,
-              headers: p.item.headers,
-              ...(p.item.body !== undefined ? { body: p.item.body } : {}),
-              timeoutMs: p.item.timeoutMs,
+        // synchronizedStart: false - plain concurrent dispatch over the keep-alive pool,
+        // without waiting for connections. Kept as an explicit opt-out; the measured
+        // release spread shows what it costs.
+        const results = await Promise.all(
+          batchItems.map((item) =>
+            dispatchPinnedHttpRequest({
+              url: item.url,
+              method: item.method,
+              headers: item.headers,
+              ...(item.body !== undefined ? { body: item.body } : {}),
+              timeoutMs: item.timeoutMs,
               safety: policy.safety,
               environment: policy.target.environment,
               tlsOptions,
@@ -372,9 +404,41 @@ async function runSingleTrial(params: {
               agent: keepAliveAgent,
               budget: ctx.budget,
               signal: trialAbort.signal,
-            });
-          }),
+            }).catch((err: unknown) =>
+              emptyDispatchResult({
+                transportError: err instanceof Error ? err.message : 'Request failed',
+              }),
+            ),
+          ),
         );
+        outcome = {
+          results,
+          barrier: {
+            status: 'disabled',
+            expected: results.length,
+            staged: 0,
+            releaseSpreadMs: computeReleaseSpreadMs(results),
+          },
+        };
+      }
+      const dispatches = outcome.results;
+      if (outcome.barrier.releaseSpreadMs !== null) {
+        releaseSpreads.push(outcome.barrier.releaseSpreadMs);
+      }
+      const unsentCount = dispatches.filter((d) => d.notSent).length;
+      if (unsentCount > 0) {
+        // Requests that never left the client do not count against the request total.
+        ctx.budget.refund(unsentCount);
+      }
+      if (outcome.barrier.status === 'not_formed') {
+        barrierStatus = 'not_formed';
+        barrierNote = formatSafeSummary(
+          `Release barrier did not form in iteration ${String(iter + 1)}: ${outcome.barrier.reason ?? 'unknown reason'} (${String(outcome.barrier.staged)} of ${String(outcome.barrier.expected)} staged). No request of this iteration was released.`,
+          true,
+          Array.from(secretSet),
+          400,
+        );
+        trialWarnings.push(barrierNote);
       }
 
       const iterStartTimestamps: number[] = [];
@@ -385,7 +449,9 @@ async function runSingleTrial(params: {
         if (!meta || !dispatch) {
           continue;
         }
-        iterStartTimestamps.push(dispatch.invokedAtMs);
+        if (!dispatch.notSent) {
+          iterStartTimestamps.push(dispatch.invokedAtMs);
+        }
         const classification = classifyHttpOperation(dispatch, policy.scenario.operation);
         const extracted = extractOperationFields(dispatch, policy.scenario.operation.extract);
         const opRecord: OperationRecord = {
@@ -404,6 +470,7 @@ async function runSingleTrial(params: {
                 errorSummary: formatSafeSummary(dispatch.transportError, true, secrets),
               }
             : {}),
+          ...(dispatch.notSent ? { notSent: true } : {}),
         };
         operations.push(opRecord);
       }
@@ -411,6 +478,10 @@ async function runSingleTrial(params: {
       if (iterStartTimestamps.length > 1) {
         const skew = Math.max(...iterStartTimestamps) - Math.min(...iterStartTimestamps);
         iterationSkews.push(skew);
+      }
+      if (outcome.barrier.status === 'not_formed') {
+        // Later iterations would race against state the failed iteration never produced.
+        break;
       }
     }
 
@@ -441,9 +512,28 @@ async function runSingleTrial(params: {
     });
 
     cleanupStatus = await executeCleanupStep(policy.scenario.cleanup, ctx);
+    redactRecords(initialCheck.snapshot, finalCheck.snapshot);
 
     const clientStartSkewMs =
       iterationSkews.length > 0 ? Math.round(Math.max(...iterationSkews) * 100) / 100 : 0;
+    const clientReleaseSpreadMs =
+      releaseSpreads.length > 0 ? Math.round(Math.max(...releaseSpreads) * 100) / 100 : null;
+
+    const sentOperations = operations.filter((op) => !op.notSent);
+    const noResponseAtAll =
+      sentOperations.length > 0 &&
+      sentOperations.every((op) => op.httpStatus === null && op.reconciledOutcome !== 'applied');
+    const vacuousNames = invariantResults.filter((r) => r.passed && r.vacuous).map((r) => r.name);
+    if (vacuousNames.length > 0) {
+      trialWarnings.push(
+        formatSafeSummary(
+          `No operation was accepted, so ${String(vacuousNames.length)} invariant(s) passed vacuously: ${vacuousNames.join(', ')}.`,
+          true,
+          secretsNow,
+          400,
+        ),
+      );
+    }
 
     let trialVerdict: TrialVerdict = 'passed';
     let verdictReason: string | null = null;
@@ -455,6 +545,13 @@ async function runSingleTrial(params: {
       const failedInv = invariantResults.find((r) => !r.passed && !r.inconclusive);
       trialVerdict = 'invariant_violated';
       verdictReason = failedInv?.message ?? 'Business invariant violated';
+    } else if (barrierStatus === 'not_formed') {
+      // The race was never run, so there is nothing a "passed" could refer to.
+      trialVerdict = 'inconclusive';
+      verdictReason = barrierNote ?? 'Release barrier did not form';
+    } else if (noResponseAtAll) {
+      trialVerdict = 'inconclusive';
+      verdictReason = `No operation received an HTTP response (${String(sentOperations.length)} transport failure(s)/timeout(s)); the race outcome is unknown.`;
     } else if (policy.scenario.finalState && !finalCheck.snapshot.passed) {
       trialVerdict = 'inconclusive';
       verdictReason = finalCheck.snapshot.errorMessage ?? 'finalState check failed';
@@ -471,6 +568,10 @@ async function runSingleTrial(params: {
       durationMs: Math.round((performance.now() - trialStartMs) * 100) / 100,
       releaseMode: concurrency.releaseMode,
       clientStartSkewMs,
+      clientReleaseSpreadMs,
+      barrierStatus,
+      ...(barrierNote !== undefined ? { barrierNote } : {}),
+      ...(trialWarnings.length > 0 ? { warnings: trialWarnings } : {}),
       preconditionStatus,
       ...(policy.scenario.initialState ? { initialState: initialCheck.snapshot } : {}),
       operations,
@@ -486,6 +587,7 @@ async function runSingleTrial(params: {
   } catch (err) {
     cleanupStatus = await executeCleanupStep(policy.scenario.cleanup, ctx);
     const msg = err instanceof Error ? err.message : 'Unexpected trial error';
+    redactRecords();
     return {
       trialIndex,
       trialId,
@@ -518,9 +620,13 @@ export async function executeRaceSuite(
   const env = options.env ?? process.env;
   const policyBaseDir = options.policyBaseDir ?? process.cwd();
   const secretSet = new Set<string>(options.initialSecretValues ?? []);
+  // The budget is created before authentication so token/login requests are counted too.
+  const budget = new RequestBudget(policy.safety.maxTotalRequests);
   const authMap = await resolveAllAuthMaterial(policy, env, {
     policyBaseDir,
     secretSink: secretSet,
+    budget,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   const tlsOptions = loadTlsRequestOptions(policy.safety.tls, policyBaseDir);
 
@@ -552,7 +658,6 @@ export async function executeRaceSuite(
         ...(lookup ? { lookup } : {}),
       });
 
-  const budget = new RequestBudget(policy.safety.maxTotalRequests);
   const suiteStartMs = performance.now();
   const trials: TrialRecord[] = [];
   const warnings: string[] = [];
@@ -560,6 +665,25 @@ export async function executeRaceSuite(
   if (policy.scenario.concurrency.releaseMode === 'http2-single-packet') {
     warnings.push(
       'http2-single-packet multiplexes streams with final-byte cork/flush over one HTTP/2 session; server-side arrival still depends on TLS record and kernel socket buffering.',
+    );
+    const op = policy.scenario.operation;
+    if (op.body === undefined && op.bodyFile === undefined) {
+      warnings.push(
+        'The operation has no request body: in http2-single-packet mode only an empty END_STREAM frame can be withheld, and servers that start handling a request when its HEADERS frame arrives are not synchronised by it.',
+      );
+    }
+  }
+  if (policy.safety.tls?.rejectUnauthorized === false) {
+    warnings.push(
+      'TLS certificate verification is disabled (safety.tls.rejectUnauthorized: false): the identity of the target was not verified.',
+    );
+  }
+  if (
+    policy.scenario.concurrency.releaseMode === 'barrier' &&
+    !policy.scenario.concurrency.synchronizedStart
+  ) {
+    warnings.push(
+      'synchronizedStart is false: requests were dispatched without waiting for their connections, so they are not released together. See timing.maxReleaseSpreadMs.',
     );
   }
 
@@ -596,6 +720,11 @@ export async function executeRaceSuite(
   }
 
   const totalDurationMs = performance.now() - suiteStartMs;
+  if (options.signal?.aborted) {
+    warnings.push(
+      `Run was interrupted: ${String(trials.length)} of ${String(policy.scenario.concurrency.trials)} trial(s) were started; this report is partial.`,
+    );
+  }
 
   return buildRaceReport({
     policy,

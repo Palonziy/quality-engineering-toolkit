@@ -4,16 +4,18 @@ import net, { type LookupFunction } from 'node:net';
 import zlib from 'node:zlib';
 import { EXIT_CODES } from '../cli/exit-codes.js';
 import { RaceGuardError } from '../domain/errors.js';
+import { describeInvalidHeaders } from '../config/header-rules.js';
 import type { AllowedEnvironment, HttpVerb, SafetyConfig, TlsConfig } from '../domain/types.js';
 import { readBoundedTextFile, resolveContainedFilePath } from '../input/file-reader.js';
 import {
   assertUrlSafetyPreFlight,
+  MAX_REDIRECT_HOPS,
   verifyTargetAddressPreConnect,
   type VerifiedTargetAddress,
 } from '../security/safety-guards.js';
 import type { RequestBudget } from './barrier.js';
 
-const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_MAX_REDIRECTS = MAX_REDIRECT_HOPS;
 
 export interface LoadedTlsOptions {
   ca?: string;
@@ -38,6 +40,15 @@ export interface PinnedHttpRequestOptions {
   redirectDepth?: number;
   initialInvokedAtMs?: number;
   deadlineMs?: number;
+  /** Label used in safety refusals; "auth.<name>..." keeps the auth-URL exemption at run time. */
+  safetyLabel?: string;
+  /** Count redirect hops against the budget without ever refusing (cleanup requests). */
+  budgetForce?: boolean;
+  /**
+   * An already connected (and, for https, TLS-established) socket to send this request on.
+   * Used by the pre-warmed release barrier; the request is sent with `Connection: close`.
+   */
+  preconnectedSocket?: net.Socket;
 }
 
 export interface HttpDispatchResult {
@@ -54,6 +65,10 @@ export interface HttpDispatchResult {
   transportError: string | null;
   invokedAtMs: number;
   completedAtMs: number;
+  /** When the final request bytes were handed to the transport (write-completion callback). */
+  flushedAtMs?: number;
+  /** The request was never released to the server. */
+  notSent?: boolean;
 }
 
 export function createPinnedLookup(
@@ -62,12 +77,23 @@ export function createPinnedLookup(
   if (!pinned) {
     return undefined;
   }
+  const records =
+    pinned.all && pinned.all.length > 0
+      ? pinned.all
+      : [{ address: pinned.address, family: pinned.family }];
   return (_hostname, opts, cb) => {
     if (opts.all) {
-      cb(null, [{ address: pinned.address, family: pinned.family }]);
+      // Every pinned record was validated, so the connection may fall back between them
+      // (IPv6 -> IPv4) without another DNS lookup.
+      cb(
+        null,
+        records.map((r) => ({ address: r.address, family: r.family })),
+      );
       return;
     }
-    cb(null, pinned.address, pinned.family);
+    const wanted = opts.family === 4 || opts.family === 6 ? opts.family : undefined;
+    const chosen = (wanted ? records.find((r) => r.family === wanted) : undefined) ?? records[0];
+    cb(null, chosen?.address ?? pinned.address, chosen?.family ?? pinned.family);
   };
 }
 
@@ -235,7 +261,34 @@ export async function dispatchPinnedHttpRequest(
   const initialInvokedAtMs = options.initialInvokedAtMs ?? performance.now();
   const deadlineMs = options.deadlineMs ?? initialInvokedAtMs + options.timeoutMs;
 
-  assertUrlSafetyPreFlight(options.url, options.safety, options.environment, 'http request');
+  assertUrlSafetyPreFlight(
+    options.url,
+    options.safety,
+    options.environment,
+    options.safetyLabel ?? 'http request',
+  );
+  const headerProblem = describeInvalidHeaders(options.headers ?? {});
+  if (headerProblem) {
+    // Reported as a failed request instead of letting node:http throw from inside the
+    // dispatch promise (which used to surface as a crash with a stack trace).
+    options.preconnectedSocket?.destroy();
+    return {
+      status: null,
+      headers: {},
+      setCookies: [],
+      bodyText: '',
+      parsedJson: undefined,
+      hasValidJson: false,
+      bytesReceived: 0,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      transportError: headerProblem,
+      invokedAtMs: initialInvokedAtMs,
+      completedAtMs: performance.now(),
+      notSent: true,
+    };
+  }
   const pinned =
     options.pinnedAddress !== undefined
       ? options.pinnedAddress
@@ -246,6 +299,7 @@ export async function dispatchPinnedHttpRequest(
   const remainingTimeoutMs = Math.max(1, Math.round(deadlineMs - performance.now()));
 
   if (options.signal?.aborted) {
+    options.preconnectedSocket?.destroy();
     return {
       status: null,
       headers: {},
@@ -260,12 +314,15 @@ export async function dispatchPinnedHttpRequest(
       transportError: 'Request aborted before dispatch',
       invokedAtMs: initialInvokedAtMs,
       completedAtMs: performance.now(),
+      notSent: true,
     };
   }
 
   const lookupFn = createPinnedLookup(pinned);
   const sniServername = isHttps ? getSniServername(parsedUrl.hostname) : undefined;
   const invokedAtMs = redirectDepth === 0 ? performance.now() : initialInvokedAtMs;
+  let flushedAtMs: number | undefined;
+  const preconnected = options.preconnectedSocket;
 
   const rawResult = await new Promise<{
     status: number | null;
@@ -304,10 +361,7 @@ export async function dispatchPinnedHttpRequest(
     };
 
     const requestHeaders: Record<string, string> = { ...(options.headers ?? {}) };
-    const hasContentLength = Object.keys(requestHeaders).some(
-      (k) => k.toLowerCase() === 'content-length',
-    );
-    if (options.body !== undefined && !hasContentLength) {
+    if (options.body !== undefined) {
       requestHeaders['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
     }
 
@@ -318,8 +372,12 @@ export async function dispatchPinnedHttpRequest(
       path: `${parsedUrl.pathname}${parsedUrl.search}`,
       method: options.method,
       headers: requestHeaders,
-      ...(options.agent ? { agent: options.agent } : {}),
-      ...(lookupFn ? { lookup: lookupFn } : {}),
+      ...(preconnected
+        ? { createConnection: () => preconnected }
+        : {
+            ...(options.agent ? { agent: options.agent } : {}),
+            ...(lookupFn ? { lookup: lookupFn } : {}),
+          }),
     };
 
     const handleResponse = (res: http.IncomingMessage): void => {
@@ -427,29 +485,45 @@ export async function dispatchPinnedHttpRequest(
       });
     };
 
-    const req = isHttps
-      ? https.request(
-          {
-            ...commonRequestOptions,
-            ...(sniServername !== undefined ? { servername: sniServername } : {}),
-            rejectUnauthorized: options.tlsOptions?.rejectUnauthorized ?? true,
-            ...(options.tlsOptions?.ca ? { ca: options.tlsOptions.ca } : {}),
-            ...(options.tlsOptions?.cert ? { cert: options.tlsOptions.cert } : {}),
-            ...(options.tlsOptions?.key ? { key: options.tlsOptions.key } : {}),
-          },
-          handleResponse,
-        )
-      : http.request(commonRequestOptions, handleResponse);
-
+    let req: http.ClientRequest | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
-      req.destroy(new Error(`Request timed out after ${String(options.timeoutMs)}ms`));
+      req?.destroy(new Error(`Request timed out after ${String(options.timeoutMs)}ms`));
     }, remainingTimeoutMs);
 
     const onAbort = (): void => {
       cancelled = true;
-      req.destroy(new Error('Request cancelled'));
+      req?.destroy(new Error('Request cancelled'));
     };
+
+    try {
+      req = isHttps
+        ? https.request(
+            {
+              ...commonRequestOptions,
+              ...(sniServername !== undefined ? { servername: sniServername } : {}),
+              rejectUnauthorized: options.tlsOptions?.rejectUnauthorized ?? true,
+              ...(options.tlsOptions?.ca ? { ca: options.tlsOptions.ca } : {}),
+              ...(options.tlsOptions?.cert ? { cert: options.tlsOptions.cert } : {}),
+              ...(options.tlsOptions?.key ? { key: options.tlsOptions.key } : {}),
+            },
+            handleResponse,
+          )
+        : http.request(commonRequestOptions, handleResponse);
+    } catch (err) {
+      preconnected?.destroy();
+      finish({
+        status: null,
+        headers: {},
+        setCookies: [],
+        bodyBuffer: Buffer.alloc(0),
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        transportError: `Request could not be created: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
 
     if (options.signal) {
       options.signal.addEventListener('abort', onAbort, { once: true });
@@ -468,10 +542,14 @@ export async function dispatchPinnedHttpRequest(
       });
     });
 
+    const onFlushed = (): void => {
+      flushedAtMs = performance.now();
+    };
     if (options.body !== undefined) {
-      req.write(options.body);
+      req.end(options.body, 'utf8', onFlushed);
+    } else {
+      req.end(onFlushed);
     }
-    req.end();
   });
 
   if (
@@ -538,7 +616,7 @@ export async function dispatchPinnedHttpRequest(
     }
 
     if (options.budget) {
-      options.budget.consume(1);
+      options.budget.consume(1, options.budgetForce ?? false);
     }
 
     const isSeeOther = rawResult.status === 303;
@@ -559,6 +637,10 @@ export async function dispatchPinnedHttpRequest(
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.tlsOptions ? { tlsOptions: options.tlsOptions } : {}),
       ...(options.budget ? { budget: options.budget } : {}),
+      ...(options.budgetForce ? { budgetForce: true } : {}),
+      ...(options.safetyLabel ? { safetyLabel: options.safetyLabel } : {}),
+      ...(options.agent ? { agent: options.agent } : {}),
+      ...(pinned ? { pinnedAddress: pinned } : {}),
     };
 
     return dispatchPinnedHttpRequest(nextOptions);
@@ -587,5 +669,6 @@ export async function dispatchPinnedHttpRequest(
     transportError: rawResult.transportError,
     invokedAtMs,
     completedAtMs,
+    ...(flushedAtMs !== undefined ? { flushedAtMs } : {}),
   };
 }

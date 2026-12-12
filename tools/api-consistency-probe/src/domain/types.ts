@@ -1,6 +1,6 @@
-export const REPORT_SCHEMA_VERSION = '1.0.0';
+export const REPORT_SCHEMA_VERSION = '1.1.0';
 export const TOOL_NAME = 'api-consistency-probe';
-export const TOOL_VERSION = '0.1.0';
+export const TOOL_VERSION = '0.1.1';
 
 export type AllowedEnvironment =
   'local' | 'dev' | 'development' | 'test' | 'ci' | 'staging' | 'sandbox';
@@ -49,6 +49,11 @@ export interface SafetyConfig {
   maxTotalRequests: number;
   maxResponseBytes: number;
   requestConcurrency: number;
+  /**
+   * Explicit override for the production-hostname heuristics (labels such as "prod", "prd",
+   * "live"). It never unlocks target.environment=production, which is always refused.
+   */
+  allowProductionLikeHostnames?: boolean;
   tls?: TlsConfig;
 }
 
@@ -120,6 +125,8 @@ export interface ProbeAssertionRule {
     equals: unknown;
   };
   timestampGte?: string;
+  /** Clock-skew allowance (ms) applied to timestampGte comparisons. Defaults to 0. */
+  timestampToleranceMs?: number;
   monotonicIncrease?: 'integer' | 'isoTimestamp' | 'semver';
   etagChanged?: boolean;
 }
@@ -178,6 +185,12 @@ export interface QualityGateConfig {
   failOnWriteErrors: boolean;
   failOnMonotonicityRegression: boolean;
   failOnTerminalErrors: boolean;
+  /** Fail when any executed sample never converged (ignored when maxTimeoutRatePercent is set). */
+  failOnNonConvergence?: boolean;
+  /** Fail when any executed sample breached the SLO (ignored when maxSloBreachRatePercent is set). */
+  failOnSloBreach?: boolean;
+  /** Fail when a configured cleanup request failed. Cleanup failures are always warned. */
+  failOnCleanupErrors?: boolean;
 }
 
 export interface ConsistencyPolicyDocument {
@@ -223,6 +236,10 @@ export interface ProbeObservationSummary {
   etag: string | null;
   lastModified: string | null;
   detail: string;
+  /** Time (ms) this request waited for a safety.requestConcurrency slot before dispatch. */
+  queueWaitMs?: number;
+  /** True when the response body was cut at safety.maxResponseBytes. */
+  truncated?: boolean;
 }
 
 export interface ExecutedProbeResult {
@@ -238,6 +255,16 @@ export interface ExecutedProbeResult {
   failureReason: string | null;
   monotonicityEvent: string | null;
   milestones: ProbeObservationSummary[];
+  /**
+   * Elapsed time (ms since the write completed) of the last read that was still not converged
+   * before the converging read; 0 when the first read converged. The true convergence instant
+   * lies in (convergenceLowerBoundMs, convergenceMs]. Null when the probe did not converge.
+   */
+  convergenceLowerBoundMs?: number | null;
+  /** Total time (ms) this probe's requests waited for a safety.requestConcurrency slot. */
+  queueWaitMs?: number;
+  /** Number of responses whose body was cut at safety.maxResponseBytes. */
+  truncatedResponses?: number;
 }
 
 export interface ExecutedWriteResult {
@@ -257,6 +284,8 @@ export interface ExecutedSampleResult {
   write: ExecutedWriteResult;
   probes: Record<string, ExecutedProbeResult>;
   cleanupStatus: 'not_configured' | 'skipped' | 'passed' | 'failed';
+  /** Redacted reason when cleanupStatus is "failed" or "skipped"; null otherwise. */
+  cleanupDetail?: string | null;
 }
 
 export interface LatencyDistribution {
@@ -278,6 +307,23 @@ export interface CacheDiagnosticsSummary {
   maxObservedAgeSec: number | null;
   distinctEtagsCount: number;
   headerSignals: Record<string, number>;
+}
+
+export interface ProbeDiagnosticsSummary {
+  /** Sum of request-concurrency queue wait (ms) across all samples of this probe. */
+  queueWaitMsTotal: number;
+  /** Largest per-sample queue wait (ms). */
+  queueWaitMsMax: number;
+  /** Samples whose queue wait was large enough to distort the measured latency. */
+  samplesWithMaterialQueueing: number;
+  /** Responses cut at safety.maxResponseBytes. */
+  truncatedResponses: number;
+  /** Mean width (ms) of the (last stale read, first fresh read] window across converged samples. */
+  meanConvergenceUncertaintyMs: number | null;
+  /** Largest such window (ms). */
+  maxConvergenceUncertaintyMs: number | null;
+  /** SLO breaches whose last stale read was still inside the SLO (verdict limited by polling). */
+  sloVerdictsWithinUncertainty: number;
 }
 
 export interface ProbeMetricsSummary {
@@ -314,6 +360,7 @@ export interface ProbeMetricsSummary {
     total: number;
   };
   cacheTelemetry?: CacheDiagnosticsSummary;
+  diagnostics?: ProbeDiagnosticsSummary;
 }
 
 export interface QualityGateCheck {
@@ -351,6 +398,8 @@ export interface ConsistencyReport {
     incompleteSamples: number;
     totalHttpRequests: number;
     durationMs: number;
+    /** Samples whose configured cleanup request failed. */
+    cleanupFailures?: number;
   };
   probes: Record<string, ProbeMetricsSummary>;
   samples: ExecutedSampleResult[];
@@ -377,6 +426,13 @@ export interface ProbeComparisonDelta {
   deltaSloBreachRatePercent: number | null;
   baselineConvergedCount: number | null;
   currentConvergedCount: number | null;
+  /** Executed samples that did not converge (timeouts, terminal errors, regressions), percent. */
+  baselineNonConvergedRatePercent?: number | null;
+  currentNonConvergedRatePercent?: number | null;
+  deltaNonConvergedRatePercent?: number | null;
+  /** True when so many samples failed to converge that the percentile is a lower bound only. */
+  currentP50Censored?: boolean;
+  currentP95Censored?: boolean;
   sloChanged: boolean;
   regressed: boolean;
   regressionReasons: string[];

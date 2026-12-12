@@ -32,6 +32,70 @@ export interface VerifiedTargetAddress {
   family: 4 | 6;
 }
 
+/** Resolver used for DNS pinning; injectable so tests never touch the system resolver. */
+export type HostLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+export type AddressVerifier = (rawUrl: string) => Promise<VerifiedTargetAddress | null>;
+
+const PRODUCTION_HOST_TOKENS = new Set(['prod', 'production', 'prd', 'live']);
+const NON_PRODUCTION_QUALIFIERS = new Set(['non', 'pre', 'not', 'no']);
+
+/**
+ * Heuristic: does a hostname advertise itself as production?
+ *
+ * Every DNS label is split on "-" and "_"; a token equal to prod / production / prd / live
+ * (optionally followed by digits, e.g. "prod2") marks the host as production unless the token
+ * right before it is a negating qualifier ("non-prod", "pre-prod"). Tokens that merely contain
+ * the letters ("product", "nonprod", "preprod") do not match. IP literals never match.
+ *
+ * This is a naming heuristic, not proof: a production host with a neutral name is not detected,
+ * which is why the host allowlist and target.environment remain the primary controls.
+ */
+export function looksLikeProductionHostname(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (net.isIP(host) !== 0) return false;
+  for (const label of host.split('.')) {
+    const tokens = label.split(/[-_]/).filter(Boolean);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const base = (tokens[i] ?? '').replace(/\d+$/, '');
+      if (!PRODUCTION_HOST_TOKENS.has(base)) continue;
+      if (i > 0 && NON_PRODUCTION_QUALIFIERS.has(tokens[i - 1] ?? '')) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True for environment names that denote production ("prod", "production-eu", "prd", "live"). */
+export function looksLikeProductionEnvironment(rawEnv: string): boolean {
+  return /^(?:prod|production|prd|live)(?:[-_.\d].*)?$/.test(rawEnv.trim().toLowerCase());
+}
+
+/**
+ * Validates a user-supplied environment name. Production-looking names are always refused and
+ * anything outside the allowlist is rejected, so a typo can never silently relax loopback rules.
+ */
+export function parseTargetEnvironment(
+  rawEnv: string,
+  label = 'target.environment',
+): AllowedEnvironment {
+  const envLower = rawEnv.trim().toLowerCase();
+  if (looksLikeProductionEnvironment(envLower)) {
+    throw new CliUsageError(
+      `Safety refusal: ${label}="${rawEnv}" looks like production. api-consistency-probe refuses to run against production environments.`,
+    );
+  }
+  const match = AllowedEnvironmentValues.find((v) => v === envLower);
+  if (!match) {
+    throw new CliUsageError(
+      `Invalid ${label} "${rawEnv}". Allowed environments: ${AllowedEnvironmentValues.join(', ')}.`,
+    );
+  }
+  return match;
+}
+
 function normalizeIpv4Tuple(ip: string): [number, number, number, number] | null {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -156,9 +220,13 @@ export function assertUrlSafetyPreFlight(
     );
   }
 
-  if (!label.startsWith('auth.') && /(?:^|\.)(?:prod|production)(?:\.|$)/i.test(hostClean)) {
+  if (
+    !label.startsWith('auth.') &&
+    !safety.allowProductionLikeHostnames &&
+    looksLikeProductionHostname(hostClean)
+  ) {
     throw new CliUsageError(
-      `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern.`,
+      `Safety refusal: hostname "${hostClean}" in ${label} matches production naming pattern. If this host is not production, set "safety.allowProductionLikeHostnames: true".`,
     );
   }
 
@@ -266,10 +334,13 @@ export function assertPolicySafetyPreFlight(
   }
 }
 
+const systemHostLookup: HostLookupFn = (hostname) => dns.lookup(hostname, { all: true });
+
 export async function verifyTargetAddressPreConnect(
   rawUrl: string,
   safety: SafetyConfig,
   environment: AllowedEnvironment,
+  lookupFn: HostLookupFn = systemHostLookup,
 ): Promise<VerifiedTargetAddress | null> {
   const url = new URL(rawUrl);
   const hostClean = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
@@ -300,7 +371,7 @@ export async function verifyTargetAddressPreConnect(
     return null;
   }
 
-  const resolved = await dns.lookup(hostClean, { all: true });
+  const resolved = await lookupFn(hostClean);
   for (const record of resolved) {
     if (isCloudMetadataIp(record.address)) {
       throw new Error(`DNS resolution returned blocked metadata IP "${record.address}".`);
@@ -317,4 +388,27 @@ export async function verifyTargetAddressPreConnect(
   }
   const first = resolved[0];
   return first ? { address: first.address, family: first.family === 6 ? 6 : 4 } : null;
+}
+
+/**
+ * Wraps verifyTargetAddressPreConnect with a short per-host cache. Polling the same host every
+ * few milliseconds would otherwise put a DNS lookup inside every timed read; the verified address
+ * stays pinned for `ttlMs`, after which it is resolved and checked again.
+ */
+export function createCachedAddressVerifier(
+  safety: SafetyConfig,
+  environment: AllowedEnvironment,
+  options: { ttlMs?: number; lookup?: HostLookupFn } = {},
+): AddressVerifier {
+  const ttlNs = BigInt(Math.max(0, Math.round(options.ttlMs ?? 5000))) * 1_000_000n;
+  const cache = new Map<string, { expiresAtNs: bigint; value: VerifiedTargetAddress | null }>();
+  return async (rawUrl: string) => {
+    const key = new URL(rawUrl).host.toLowerCase();
+    const now = process.hrtime.bigint();
+    const hit = cache.get(key);
+    if (hit && now < hit.expiresAtNs) return hit.value;
+    const value = await verifyTargetAddressPreConnect(rawUrl, safety, environment, options.lookup);
+    cache.set(key, { expiresAtNs: now + ttlNs, value });
+    return value;
+  };
 }

@@ -1,0 +1,1428 @@
+{
+  "collection": {
+    "_": {
+      "postman_id": "col-audit-fixture-001"
+    },
+    "item": [
+      {
+        "id": "2373cc27-f9bb-4a98-a16e-5b75544d8ab1",
+        "name": "Auth",
+        "item": [
+          {
+            "id": "1c4e07e7-373a-40d0-ac31-3e16cd67ebec",
+            "name": "Login User",
+            "request": {
+              "url": {
+                "protocol": "http",
+                "port": "64965",
+                "path": ["v1", "users", "42", "session"],
+                "host": ["127", "0", "0", "1"],
+                "query": [
+                  {
+                    "key": "api_key",
+                    "value": "fixture_secret_key"
+                  }
+                ],
+                "variable": []
+              },
+              "header": [
+                {
+                  "key": "Authorization",
+                  "value": "Bearer secret_fixture_jwt_abc"
+                }
+              ],
+              "method": "POST"
+            },
+            "response": [],
+            "event": []
+          }
+        ],
+        "event": []
+      },
+      {
+        "id": "aa2898c2-20b8-4ac3-9df0-f5f45eeb7ac4",
+        "name": "Orders",
+        "item": [
+          {
+            "id": "06c000c9-394f-40ca-8f16-9bae639eb694",
+            "name": "Exports",
+            "item": [
+              {
+                "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+                "name": "Export Orders",
+                "request": {
+                  "url": {
+                    "protocol": "http",
+                    "port": "64965",
+                    "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+                    "host": ["127", "0", "0", "1"],
+                    "query": [
+                      {
+                        "key": "api_key",
+                        "value": "export_secret_99"
+                      }
+                    ],
+                    "variable": []
+                  },
+                  "header": [
+                    {
+                      "key": "Content-Type",
+                      "value": "application/json"
+                    }
+                  ],
+                  "method": "POST"
+                },
+                "response": [],
+                "event": [
+                  {
+                    "listen": "test",
+                    "script": {
+                      "id": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+                      "type": "text/javascript",
+                      "exec": ["pm.test('not throttled', () => pm.response.to.have.status(200));"],
+                      "_lastExecutionId": "83822f1d-8c0a-4023-ae82-217cdf954ab7"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+                "name": "Admin Audit",
+                "request": {
+                  "url": {
+                    "protocol": "http",
+                    "port": "64965",
+                    "path": ["v1", "admin", "audit"],
+                    "host": ["127", "0", "0", "1"],
+                    "query": [],
+                    "variable": []
+                  },
+                  "method": "GET"
+                },
+                "response": [],
+                "event": []
+              }
+            ],
+            "event": []
+          }
+        ],
+        "event": []
+      }
+    ],
+    "event": [],
+    "variable": [],
+    "info": {
+      "_postman_id": "col-audit-fixture-001",
+      "name": "Mock Commerce API",
+      "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    }
+  },
+  "environment": {
+    "id": "080c7972-98c9-4dec-8c10-546348a62265",
+    "values": []
+  },
+  "globals": {
+    "id": "6adaa251-e802-460f-8de4-ac136eb55b57",
+    "values": []
+  },
+  "run": {
+    "stats": {
+      "iterations": {
+        "total": 2,
+        "pending": 0,
+        "failed": 0
+      },
+      "items": {
+        "total": 6,
+        "pending": 0,
+        "failed": 0
+      },
+      "scripts": {
+        "total": 2,
+        "pending": 0,
+        "failed": 0
+      },
+      "prerequests": {
+        "total": 6,
+        "pending": 0,
+        "failed": 0
+      },
+      "requests": {
+        "total": 6,
+        "pending": 0,
+        "failed": 0
+      },
+      "tests": {
+        "total": 6,
+        "pending": 0,
+        "failed": 0
+      },
+      "assertions": {
+        "total": 2,
+        "pending": 0,
+        "failed": 1
+      },
+      "testScripts": {
+        "total": 2,
+        "pending": 0,
+        "failed": 0
+      },
+      "prerequestScripts": {
+        "total": 0,
+        "pending": 0,
+        "failed": 0
+      },
+      "responses": {
+        "total": 6,
+        "pending": 0,
+        "failed": 0,
+        "totalResponseTime": 115
+      }
+    },
+    "timings": {
+      "responseAverage": 19.166666666666668,
+      "responseMin": 7,
+      "responseMax": 67,
+      "responseSd": 21.505167337694026,
+      "dnsAverage": 0,
+      "dnsMin": 0,
+      "dnsMax": 0,
+      "dnsSd": 0,
+      "firstByteAverage": 0,
+      "firstByteMin": 0,
+      "firstByteMax": 0,
+      "firstByteSd": 0,
+      "started": 1797087994375,
+      "completed": 1797087995046
+    },
+    "executions": [
+      {
+        "cursor": {
+          "position": 0,
+          "iteration": 0,
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "empty": false,
+          "eof": false,
+          "bof": true,
+          "cr": false,
+          "ref": "50e7dc2b-1316-4242-afa7-d7fff29b0d47",
+          "httpRequestId": "cd557e6d-571e-45e3-849a-75007e1292db"
+        },
+        "item": {
+          "id": "1c4e07e7-373a-40d0-ac31-3e16cd67ebec",
+          "name": "Login User",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "users", "42", "session"],
+              "host": ["127", "0", "0", "1"],
+              "query": [
+                {
+                  "key": "api_key",
+                  "value": "fixture_secret_key"
+                }
+              ],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer secret_fixture_jwt_abc"
+              },
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "51f1c2d3-14ad-4245-89ac-44b3fa6f1a9f",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              },
+              {
+                "key": "Content-Length",
+                "value": "0",
+                "system": true
+              }
+            ],
+            "method": "POST"
+          },
+          "response": [],
+          "event": []
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "users", "42", "session"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "fixture_secret_key"
+              }
+            ],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer secret_fixture_jwt_abc"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "51f1c2d3-14ad-4245-89ac-44b3fa6f1a9f",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "id": "1c4e07e7-373a-40d0-ac31-3e16cd67ebec",
+        "response": {
+          "id": "fa2f585c-eb5d-4607-8b2c-00f97abdab9b",
+          "status": "OK",
+          "code": 200,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:34 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 125]
+          },
+          "cookie": [],
+          "responseTime": 67,
+          "responseSize": 11,
+          "downloadedBytes": 11
+        }
+      },
+      {
+        "cursor": {
+          "ref": "9890222a-925a-4f91-9c9d-652528dfcb1e",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 1,
+          "iteration": 0,
+          "httpRequestId": "04e79ae4-a24a-4e59-96aa-99a079f9ae99"
+        },
+        "item": {
+          "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+          "name": "Export Orders",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+              "host": ["127", "0", "0", "1"],
+              "query": [
+                {
+                  "key": "api_key",
+                  "value": "export_secret_99"
+                }
+              ],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "a39190d1-5be6-40ce-ace1-151c402f2658",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              },
+              {
+                "key": "Content-Length",
+                "value": "0",
+                "system": true
+              }
+            ],
+            "method": "POST"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "id": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+                "type": "text/javascript",
+                "exec": ["pm.test('not throttled', () => pm.response.to.have.status(200));"]
+              }
+            }
+          ]
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "export_secret_99"
+              }
+            ],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "a39190d1-5be6-40ce-ace1-151c402f2658",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+        "response": {
+          "id": "59c0c54c-528d-4a35-9a9e-8f56b1deca67",
+          "status": "OK",
+          "code": 200,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "RateLimit-Policy",
+              "value": "\"exports\";q=2;w=60"
+            },
+            {
+              "key": "RateLimit",
+              "value": "\"exports\";r=1;t=45"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:34 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 120, 112, 111, 114, 116, 101, 100, 34, 58, 116, 114, 117, 101, 125
+            ]
+          },
+          "cookie": [],
+          "responseTime": 12,
+          "responseSize": 17,
+          "downloadedBytes": 17
+        },
+        "assertions": [
+          {
+            "assertion": "not throttled",
+            "skipped": false
+          }
+        ]
+      },
+      {
+        "cursor": {
+          "ref": "29ad340e-c02a-4e07-a0cf-722825fff825",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 2,
+          "iteration": 0,
+          "httpRequestId": "0777c8e9-1c21-4e77-9537-f8aab60cba44"
+        },
+        "item": {
+          "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+          "name": "Admin Audit",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "admin", "audit"],
+              "host": ["127", "0", "0", "1"],
+              "query": [],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "4f5777fc-79e3-4c62-8292-f92698d0e8e5",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              }
+            ],
+            "method": "GET"
+          },
+          "response": [],
+          "event": []
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "admin", "audit"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "4f5777fc-79e3-4c62-8292-f92698d0e8e5",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+        "response": {
+          "id": "6f10a2b6-a6ae-4f13-8138-defa8a0741a2",
+          "status": "Forbidden",
+          "code": 403,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:34 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 102, 111, 114, 98, 105, 100, 100, 101,
+              110, 34, 125
+            ]
+          },
+          "cookie": [],
+          "responseTime": 8,
+          "responseSize": 21,
+          "downloadedBytes": 21
+        }
+      },
+      {
+        "cursor": {
+          "ref": "47f95c0b-cb20-4c82-89c3-4bd565c6dbaf",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 0,
+          "iteration": 1,
+          "cr": true,
+          "httpRequestId": "a8c338be-de76-4d4b-b67d-e50b4c4b8161"
+        },
+        "item": {
+          "id": "1c4e07e7-373a-40d0-ac31-3e16cd67ebec",
+          "name": "Login User",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "users", "42", "session"],
+              "host": ["127", "0", "0", "1"],
+              "query": [
+                {
+                  "key": "api_key",
+                  "value": "fixture_secret_key"
+                }
+              ],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer secret_fixture_jwt_abc"
+              },
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "8f4247f4-5b5a-45a7-9f4f-285c5668bbb8",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              },
+              {
+                "key": "Content-Length",
+                "value": "0",
+                "system": true
+              }
+            ],
+            "method": "POST"
+          },
+          "response": [],
+          "event": []
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "users", "42", "session"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "fixture_secret_key"
+              }
+            ],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer secret_fixture_jwt_abc"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "8f4247f4-5b5a-45a7-9f4f-285c5668bbb8",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "id": "1c4e07e7-373a-40d0-ac31-3e16cd67ebec",
+        "response": {
+          "id": "c2de9594-bd2d-4b29-96ba-dc2d2110e819",
+          "status": "OK",
+          "code": 200,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:34 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 125]
+          },
+          "cookie": [],
+          "responseTime": 8,
+          "responseSize": 11,
+          "downloadedBytes": 11
+        }
+      },
+      {
+        "cursor": {
+          "ref": "37fb0987-b181-4352-8f59-ba353f1bf229",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 1,
+          "iteration": 1,
+          "httpRequestId": "14c1da6c-1567-4ffa-84fd-cbdd769b96f3"
+        },
+        "item": {
+          "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+          "name": "Export Orders",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+              "host": ["127", "0", "0", "1"],
+              "query": [
+                {
+                  "key": "api_key",
+                  "value": "export_secret_99"
+                }
+              ],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "5f84f378-1850-4e1f-b3c2-5068f32a2d4c",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              },
+              {
+                "key": "Content-Length",
+                "value": "0",
+                "system": true
+              }
+            ],
+            "method": "POST"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "id": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+                "type": "text/javascript",
+                "exec": ["pm.test('not throttled', () => pm.response.to.have.status(200));"]
+              }
+            }
+          ]
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "export_secret_99"
+              }
+            ],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "5f84f378-1850-4e1f-b3c2-5068f32a2d4c",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+        "response": {
+          "id": "73a26720-9ddb-4d17-bd00-c750cb7034af",
+          "status": "Too Many Requests",
+          "code": 429,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Retry-After",
+              "value": "15"
+            },
+            {
+              "key": "RateLimit-Policy",
+              "value": "\"exports\";q=2;w=60"
+            },
+            {
+              "key": "RateLimit",
+              "value": "\"exports\";r=0;t=15"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:34 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 114, 97, 116, 101, 32, 108, 105, 109,
+              105, 116, 32, 101, 120, 99, 101, 101, 100, 101, 100, 34, 125
+            ]
+          },
+          "cookie": [],
+          "responseTime": 13,
+          "responseSize": 31,
+          "downloadedBytes": 31
+        },
+        "assertions": [
+          {
+            "assertion": "not throttled",
+            "skipped": false,
+            "error": {
+              "name": "AssertionError",
+              "index": 0,
+              "test": "not throttled",
+              "message": "expected response to have status code 200 but got 429",
+              "stack": "AssertionError: expected response to have status code 200 but got 429\n   at Object.eval sandbox-script.js:1:2)"
+            }
+          }
+        ]
+      },
+      {
+        "cursor": {
+          "ref": "f99c40d9-37f3-4dfb-8083-ccc046e2942d",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 2,
+          "iteration": 1,
+          "httpRequestId": "17f43de9-e057-472b-ace1-ea1d4642778b"
+        },
+        "item": {
+          "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+          "name": "Admin Audit",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "admin", "audit"],
+              "host": ["127", "0", "0", "1"],
+              "query": [],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "User-Agent",
+                "value": "PostmanRuntime/7.56.1",
+                "system": true
+              },
+              {
+                "key": "Accept",
+                "value": "*/*",
+                "system": true
+              },
+              {
+                "key": "Cache-Control",
+                "value": "no-cache",
+                "system": true
+              },
+              {
+                "key": "Postman-Token",
+                "value": "a9eec019-458f-480d-8cf1-c89100400c2a",
+                "system": true
+              },
+              {
+                "key": "Host",
+                "value": "127.0.0.1:64965",
+                "system": true
+              },
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip, deflate, br",
+                "system": true
+              },
+              {
+                "key": "Connection",
+                "value": "keep-alive",
+                "system": true
+              }
+            ],
+            "method": "GET"
+          },
+          "response": [],
+          "event": []
+        },
+        "request": {
+          "url": {
+            "protocol": "http",
+            "port": "64965",
+            "path": ["v1", "admin", "audit"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "header": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "a9eec019-458f-480d-8cf1-c89100400c2a",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:64965",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+        "response": {
+          "id": "29a95b25-11ea-45ac-8b7e-0048867d7c07",
+          "status": "Forbidden",
+          "code": 403,
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:35 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 102, 111, 114, 98, 105, 100, 100, 101,
+              110, 34, 125
+            ]
+          },
+          "cookie": [],
+          "responseTime": 7,
+          "responseSize": 21,
+          "downloadedBytes": 21
+        }
+      }
+    ],
+    "transfers": {
+      "responseTotal": 112
+    },
+    "failures": [
+      {
+        "error": {
+          "name": "AssertionError",
+          "index": 0,
+          "test": "not throttled",
+          "message": "expected response to have status code 200 but got 429",
+          "stack": "AssertionError: expected response to have status code 200 but got 429\n   at Object.eval sandbox-script.js:1:2)",
+          "checksum": "fe720c1218e252d5a2110bd930bcf5c7",
+          "id": "3f75d24d-c620-436f-8079-9fd81e342ae8",
+          "timestamp": 1797087994932,
+          "stacktrace": [
+            {
+              "fileName": "sandbox-script.js",
+              "lineNumber": 1,
+              "functionName": "Object.eval",
+              "typeName": "Object",
+              "methodName": "eval",
+              "columnNumber": 2,
+              "native": false
+            }
+          ]
+        },
+        "at": "assertion:0 in test-script",
+        "source": {
+          "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+          "name": "Export Orders",
+          "request": {
+            "url": {
+              "protocol": "http",
+              "port": "64965",
+              "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+              "host": ["127", "0", "0", "1"],
+              "query": [
+                {
+                  "key": "api_key",
+                  "value": "export_secret_99"
+                }
+              ],
+              "variable": []
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "id": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+                "type": "text/javascript",
+                "exec": ["pm.test('not throttled', () => pm.response.to.have.status(200));"],
+                "_lastExecutionId": "83822f1d-8c0a-4023-ae82-217cdf954ab7"
+              }
+            }
+          ]
+        },
+        "parent": {
+          "id": "06c000c9-394f-40ca-8f16-9bae639eb694",
+          "name": "Exports",
+          "item": [
+            {
+              "id": "e6478d9a-62b2-4972-839c-516e1b6ab92a",
+              "name": "Export Orders",
+              "request": {
+                "url": {
+                  "protocol": "http",
+                  "port": "64965",
+                  "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+                  "host": ["127", "0", "0", "1"],
+                  "query": [
+                    {
+                      "key": "api_key",
+                      "value": "export_secret_99"
+                    }
+                  ],
+                  "variable": []
+                },
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "method": "POST"
+              },
+              "response": [],
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "id": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+                    "type": "text/javascript",
+                    "exec": ["pm.test('not throttled', () => pm.response.to.have.status(200));"],
+                    "_lastExecutionId": "83822f1d-8c0a-4023-ae82-217cdf954ab7"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "0c288247-b6a0-4bfd-8ae1-80933f9d3f13",
+              "name": "Admin Audit",
+              "request": {
+                "url": {
+                  "protocol": "http",
+                  "port": "64965",
+                  "path": ["v1", "admin", "audit"],
+                  "host": ["127", "0", "0", "1"],
+                  "query": [],
+                  "variable": []
+                },
+                "method": "GET"
+              },
+              "response": [],
+              "event": []
+            }
+          ],
+          "event": []
+        },
+        "cursor": {
+          "ref": "37fb0987-b181-4352-8f59-ba353f1bf229",
+          "length": 3,
+          "cycles": 2,
+          "partitionIndex": 0,
+          "partitionCycles": 0,
+          "position": 1,
+          "iteration": 1,
+          "httpRequestId": "14c1da6c-1567-4ffa-84fd-cbdd769b96f3",
+          "scriptId": "a60f5b07-f626-4eb3-b109-8c3c070bb6f9",
+          "execution": "83822f1d-8c0a-4023-ae82-217cdf954ab7"
+        }
+      }
+    ],
+    "error": null
+  }
+}

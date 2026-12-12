@@ -1,0 +1,882 @@
+{
+  "run": {
+    "meta": {
+      "collectionId": "col-audit-fixture-001",
+      "collectionName": "Mock Commerce API",
+      "started": 1797087975307,
+      "completed": 1797087976104,
+      "duration": 797
+    },
+    "summary": {
+      "iterations": {
+        "executed": 2,
+        "errors": 0
+      },
+      "executedRequests": {
+        "executed": 8,
+        "errors": 2
+      },
+      "prerequestScripts": {
+        "executed": 0,
+        "errors": 0
+      },
+      "postresponseScripts": {
+        "executed": 2,
+        "errors": 0
+      },
+      "tests": {
+        "executed": 2,
+        "failed": 1,
+        "passed": 1,
+        "skipped": 0
+      },
+      "timeStats": {
+        "responseAverage": 13.238095238095237,
+        "responseMin": 5,
+        "responseMax": 43,
+        "responseStandardDeviation": 14.451576819238735
+      }
+    },
+    "executions": [
+      {
+        "iterationCount": 0,
+        "requestExecuted": {
+          "id": "39630dd1-d126-4e7f-8f23-a45f2e8e8fea",
+          "name": "Login User",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "users", "42", "session"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "fixture_secret_key"
+              }
+            ],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer secret_fixture_jwt_abc"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "8e20be95-6880-40c4-9a39-40188b8495dd",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "response": {
+          "id": "d1b93047-9b2e-4785-8f5b-2c45580b6e30",
+          "_details": {
+            "name": "OK",
+            "detail": "Standard response for successful HTTP requests. The actual response will depend on the request method used. In a GET request, the response will contain an entity corresponding to the requested resource. In a POST request the response will contain an entity describing or containing the result of the action.",
+            "code": 200,
+            "standardName": "OK"
+          },
+          "status": "OK",
+          "code": 200,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 125]
+          },
+          "cookies": [],
+          "responseTime": 43,
+          "responseSize": 11,
+          "downloadedBytes": 11
+        },
+        "tests": [],
+        "errors": []
+      },
+      {
+        "iterationCount": 0,
+        "requestExecuted": {
+          "id": "543cb5b5-b814-40bb-9c74-a8100bb25ee2",
+          "name": "Export Orders",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "export_secret_99"
+              }
+            ],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "c1b86be0-7e1d-4b89-b185-21ac4cc491eb",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "response": {
+          "id": "7740653e-b2b8-4d38-b5aa-60102f00c7cb",
+          "_details": {
+            "name": "OK",
+            "detail": "Standard response for successful HTTP requests. The actual response will depend on the request method used. In a GET request, the response will contain an entity corresponding to the requested resource. In a POST request the response will contain an entity describing or containing the result of the action.",
+            "code": 200,
+            "standardName": "OK"
+          },
+          "status": "OK",
+          "code": 200,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "RateLimit-Policy",
+              "value": "\"exports\";q=2;w=60"
+            },
+            {
+              "key": "RateLimit",
+              "value": "\"exports\";r=1;t=45"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 120, 112, 111, 114, 116, 101, 100, 34, 58, 116, 114, 117, 101, 125
+            ]
+          },
+          "cookies": [],
+          "responseTime": 7,
+          "responseSize": 17,
+          "downloadedBytes": 17
+        },
+        "tests": [
+          {
+            "name": "not throttled",
+            "status": "passed"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "iterationCount": 0,
+        "requestExecuted": {
+          "id": "037c694f-eb92-4b9a-83d1-3aaf8887abc8",
+          "name": "Admin Audit",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "admin", "audit"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "a9f6176e-b2cb-4cab-afba-902dd0f967f8",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "response": {
+          "id": "b85e8012-7d7c-4b50-9cc9-5257033eb13e",
+          "_details": {
+            "name": "Forbidden",
+            "detail": "The request was a legal request, but the server is refusing to respond to it. Unlike a 401 Unauthorized response, authenticating will make no difference.",
+            "code": 403,
+            "standardName": "Forbidden"
+          },
+          "status": "Forbidden",
+          "code": 403,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 102, 111, 114, 98, 105, 100, 100, 101,
+              110, 34, 125
+            ]
+          },
+          "cookies": [],
+          "responseTime": 6,
+          "responseSize": 21,
+          "downloadedBytes": 21
+        },
+        "tests": [],
+        "errors": []
+      },
+      {
+        "iterationCount": 0,
+        "requestExecuted": {
+          "id": "4cc3215e-909c-4e5b-a3a7-1daa27240938",
+          "name": "Dead Host",
+          "url": {
+            "protocol": "http",
+            "port": "9",
+            "path": ["v1", "unreachable"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "a2b8cdf3-ce43-4381-a9c9-933ef9f65c95",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:9",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "tests": [],
+        "errors": [
+          {
+            "errno": -4078,
+            "code": "ECONNREFUSED",
+            "syscall": "connect",
+            "address": "127.0.0.1",
+            "port": 9,
+            "name": "Error",
+            "message": "connect ECONNREFUSED 127.0.0.1:9",
+            "stack": "Error: connect ECONNREFUSED 127.0.0.1:9\n    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1637:16)",
+            "timestamp": 1797087975701,
+            "stacktrace": [
+              {
+                "fileName": "node:net",
+                "lineNumber": 1637,
+                "functionName": "TCPConnectWrap.afterConnect [as oncomplete]",
+                "typeName": "TCPConnectWrap",
+                "methodName": "afterConnect [as oncomplete]",
+                "columnNumber": 16,
+                "native": false
+              }
+            ],
+            "source": "request"
+          }
+        ]
+      },
+      {
+        "iterationCount": 1,
+        "requestExecuted": {
+          "id": "39630dd1-d126-4e7f-8f23-a45f2e8e8fea",
+          "name": "Login User",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "users", "42", "session"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "fixture_secret_key"
+              }
+            ],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer secret_fixture_jwt_abc"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "e27cff7f-4444-4b2a-93fd-05295e376a71",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "response": {
+          "id": "a16758a6-44fc-45a0-9697-cff73750eddf",
+          "_details": {
+            "name": "OK",
+            "detail": "Standard response for successful HTTP requests. The actual response will depend on the request method used. In a GET request, the response will contain an entity corresponding to the requested resource. In a POST request the response will contain an entity describing or containing the result of the action.",
+            "code": 200,
+            "standardName": "OK"
+          },
+          "status": "OK",
+          "code": 200,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 125]
+          },
+          "cookies": [],
+          "responseTime": 6,
+          "responseSize": 11,
+          "downloadedBytes": 11
+        },
+        "tests": [],
+        "errors": []
+      },
+      {
+        "iterationCount": 1,
+        "requestExecuted": {
+          "id": "543cb5b5-b814-40bb-9c74-a8100bb25ee2",
+          "name": "Export Orders",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "orders", "550e8400-e29b-41d4-a716-446655440000", "export"],
+            "host": ["127", "0", "0", "1"],
+            "query": [
+              {
+                "key": "api_key",
+                "value": "export_secret_99"
+              }
+            ],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "eff33e89-4651-4462-93f8-2816374c7a83",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            },
+            {
+              "key": "Content-Length",
+              "value": "0",
+              "system": true
+            }
+          ],
+          "method": "POST"
+        },
+        "response": {
+          "id": "52751a0b-9010-4827-b94d-c79a909e9d86",
+          "_details": {
+            "name": "Too Many Requests",
+            "detail": "The user has sent too many requests in a given amount of time. Intended for use with rate limiting schemes. Proposed in an Internet-Draft.",
+            "code": 429,
+            "standardName": "Too Many Requests"
+          },
+          "status": "Too Many Requests",
+          "code": 429,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Retry-After",
+              "value": "15"
+            },
+            {
+              "key": "RateLimit-Policy",
+              "value": "\"exports\";q=2;w=60"
+            },
+            {
+              "key": "RateLimit",
+              "value": "\"exports\";r=0;t=15"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 114, 97, 116, 101, 32, 108, 105, 109,
+              105, 116, 32, 101, 120, 99, 101, 101, 100, 101, 100, 34, 125
+            ]
+          },
+          "cookies": [],
+          "responseTime": 5,
+          "responseSize": 31,
+          "downloadedBytes": 31
+        },
+        "tests": [
+          {
+            "name": "not throttled",
+            "error": {
+              "name": "AssertionError",
+              "index": 0,
+              "test": "not throttled",
+              "message": "expected response to have status code 200 but got 429",
+              "stack": "AssertionError: expected response to have status code 200 but got 429\n   at Object.eval sandbox-script.js:1:2)"
+            },
+            "status": "failed"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "iterationCount": 1,
+        "requestExecuted": {
+          "id": "037c694f-eb92-4b9a-83d1-3aaf8887abc8",
+          "name": "Admin Audit",
+          "url": {
+            "protocol": "http",
+            "port": "51758",
+            "path": ["v1", "admin", "audit"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "279b64dc-a948-42cc-b89f-07df5082fb3e",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:51758",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "response": {
+          "id": "6911dd37-312b-417d-bdd4-faa5e1288210",
+          "_details": {
+            "name": "Forbidden",
+            "detail": "The request was a legal request, but the server is refusing to respond to it. Unlike a 401 Unauthorized response, authenticating will make no difference.",
+            "code": 403,
+            "standardName": "Forbidden"
+          },
+          "status": "Forbidden",
+          "code": 403,
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "key": "Date",
+              "value": "Sat, 12 Dec 2026 15:06:15 GMT"
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive"
+            },
+            {
+              "key": "Keep-Alive",
+              "value": "timeout=5"
+            },
+            {
+              "key": "Transfer-Encoding",
+              "value": "chunked"
+            }
+          ],
+          "stream": {
+            "type": "Buffer",
+            "data": [
+              123, 34, 101, 114, 114, 111, 114, 34, 58, 34, 102, 111, 114, 98, 105, 100, 100, 101,
+              110, 34, 125
+            ]
+          },
+          "cookies": [],
+          "responseTime": 7,
+          "responseSize": 21,
+          "downloadedBytes": 21
+        },
+        "tests": [],
+        "errors": []
+      },
+      {
+        "iterationCount": 1,
+        "requestExecuted": {
+          "id": "4cc3215e-909c-4e5b-a3a7-1daa27240938",
+          "name": "Dead Host",
+          "url": {
+            "protocol": "http",
+            "port": "9",
+            "path": ["v1", "unreachable"],
+            "host": ["127", "0", "0", "1"],
+            "query": [],
+            "variable": []
+          },
+          "headers": [
+            {
+              "key": "User-Agent",
+              "value": "PostmanRuntime/7.56.1",
+              "system": true
+            },
+            {
+              "key": "Accept",
+              "value": "*/*",
+              "system": true
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-cache",
+              "system": true
+            },
+            {
+              "key": "Postman-Token",
+              "value": "66ffabae-5034-4e85-85cf-032448b37f94",
+              "system": true
+            },
+            {
+              "key": "Host",
+              "value": "127.0.0.1:9",
+              "system": true
+            },
+            {
+              "key": "Accept-Encoding",
+              "value": "gzip, deflate, br",
+              "system": true
+            },
+            {
+              "key": "Connection",
+              "value": "keep-alive",
+              "system": true
+            }
+          ],
+          "method": "GET"
+        },
+        "tests": [],
+        "errors": [
+          {
+            "errno": -4078,
+            "code": "ECONNREFUSED",
+            "syscall": "connect",
+            "address": "127.0.0.1",
+            "port": 9,
+            "name": "Error",
+            "message": "connect ECONNREFUSED 127.0.0.1:9",
+            "stack": "Error: connect ECONNREFUSED 127.0.0.1:9\n    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1637:16)",
+            "timestamp": 1797087976057,
+            "stacktrace": [
+              {
+                "fileName": "node:net",
+                "lineNumber": 1637,
+                "functionName": "TCPConnectWrap.afterConnect [as oncomplete]",
+                "typeName": "TCPConnectWrap",
+                "methodName": "afterConnect [as oncomplete]",
+                "columnNumber": 16,
+                "native": false
+              }
+            ],
+            "source": "request"
+          }
+        ]
+      }
+    ],
+    "runError": null
+  }
+}

@@ -70,6 +70,11 @@ export function readBoundedTextFile(
     );
   }
 
+  // A UTF-8 byte-order mark (written by default by some Windows editors) is not content.
+  if (content.charCodeAt(0) === 0xfeff) {
+    content = content.slice(1);
+  }
+
   if (!content.trim()) {
     throw new InputFileError(`${label} file is empty: "${rawPath}".`);
   }

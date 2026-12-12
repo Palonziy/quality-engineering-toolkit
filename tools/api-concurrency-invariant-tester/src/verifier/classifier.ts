@@ -15,17 +15,19 @@ export function classifyHttpOperation(
   if (dispatch.transportError !== null || dispatch.status === null) {
     return 'TRANSPORT_ERROR';
   }
+  // The policy's explicit status lists win over the generic 5xx rule: an API that signals
+  // contention with 503 (listed in expectedConflictStatuses) is not a server error.
+  if (operation.expectedSuccessStatuses.includes(dispatch.status)) {
+    return dispatch.truncated ? 'MALFORMED_RESPONSE' : 'ACCEPTED';
+  }
+  if (operation.expectedConflictStatuses.includes(dispatch.status)) {
+    return 'EXPECTED_CONFLICT';
+  }
   if (dispatch.status >= 500) {
     return 'SERVER_ERROR';
   }
   if (dispatch.truncated) {
     return 'MALFORMED_RESPONSE';
-  }
-  if (operation.expectedSuccessStatuses.includes(dispatch.status)) {
-    return 'ACCEPTED';
-  }
-  if (operation.expectedConflictStatuses.includes(dispatch.status)) {
-    return 'EXPECTED_CONFLICT';
   }
   return 'REJECTED';
 }

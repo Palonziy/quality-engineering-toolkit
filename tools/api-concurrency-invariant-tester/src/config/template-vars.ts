@@ -28,8 +28,9 @@ export function interpolateTemplateString(
   encodeUriComponents = false,
 ): string {
   return raw.replace(PLACEHOLDER_REGEX, (full, name: string) => {
+    if (!Object.hasOwn(vars, name)) return full;
     const val = vars[name];
-    if (val === undefined) return full;
+    if (typeof val !== 'string') return full;
     return encodeUriComponents ? encodeURIComponent(val) : val;
   });
 }

@@ -1,9 +1,10 @@
-import { formatSafeErrorSummary, sanitizeDisplayText } from '../domain/redaction.js';
+import { formatSafeErrorSummary, sanitizeLabel } from '../domain/redaction.js';
 import type {
   NormalizedExecution,
   NormalizedExecutionReport,
   TimingPrecision,
 } from '../domain/types.js';
+import { checkRecognisedEntries, createEntryWarningCollector } from './adapter-diagnostics.js';
 import {
   buildCollectionFolderLookup,
   buildEndpointKey,
@@ -11,7 +12,11 @@ import {
   normalizeResponseHeaders,
   normalizeUrlInput,
 } from './normalize-helpers.js';
-import { PostmanCliExecutionSchema, validatePostmanCliJsonReport } from './postman-cli-schema.js';
+import {
+  PostmanCliErrorObjectSchema,
+  PostmanCliExecutionSchema,
+  validatePostmanCliJsonReport,
+} from './postman-cli-schema.js';
 
 function parseOptionalEpochMs(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
@@ -26,6 +31,44 @@ function parseOptionalEpochMs(raw: unknown): number | null {
   return null;
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function describeErrorObject(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    return nonEmptyString(raw);
+  }
+  const parsed = PostmanCliErrorObjectSchema.safeParse(raw);
+  if (!parsed.success) {
+    return null;
+  }
+  const { code, name, message } = parsed.data;
+  const text = [typeof code === 'number' ? String(code) : code, name, message]
+    .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    .join(': ');
+  return text || null;
+}
+
+/**
+ * Native reports list request-level and script-level errors in one "errors" array. Only errors
+ * raised while sending the request (source "request", or any error when no response exists)
+ * are transport failures.
+ */
+function pickNativeRequestError(rawErrors: unknown[] | null | undefined, hasResponse: boolean) {
+  if (!Array.isArray(rawErrors) || rawErrors.length === 0) {
+    return null;
+  }
+  const requestLevel = rawErrors.find(
+    (e) => e !== null && typeof e === 'object' && (e as { source?: unknown }).source === 'request',
+  );
+  const candidate: unknown = requestLevel ?? (hasResponse ? undefined : rawErrors[0]);
+  if (candidate === undefined) {
+    return null;
+  }
+  return describeErrorObject(candidate) ?? 'Transport error';
+}
+
 export function adaptPostmanCliJsonReport(
   rawData: unknown,
   options: { redact?: boolean } = {},
@@ -35,31 +78,33 @@ export function adaptPostmanCliJsonReport(
   const warnings: string[] = [];
 
   const col = validated.collection;
-  const collectionName =
-    typeof col?.name === 'string' && col.name.trim()
-      ? sanitizeDisplayText(col.name)
-      : typeof col?.info?.name === 'string' && col.info.name.trim()
-        ? sanitizeDisplayText(col.info.name)
-        : null;
-  const collectionId =
-    typeof col?.id === 'string' && col.id.trim()
-      ? sanitizeDisplayText(col.id)
-      : typeof col?.info?._postman_id === 'string' && col.info._postman_id.trim()
-        ? sanitizeDisplayText(col.info._postman_id)
-        : null;
-  const environmentName =
-    typeof validated.environment?.name === 'string' && validated.environment.name.trim()
-      ? sanitizeDisplayText(validated.environment.name)
-      : null;
+  const meta = validated.run.meta;
+  const rawCollectionName =
+    nonEmptyString(col?.name) ??
+    nonEmptyString(col?.info?.name) ??
+    nonEmptyString(meta?.collectionName);
+  const collectionName = rawCollectionName ? sanitizeLabel(rawCollectionName, redact) : null;
+  const rawCollectionId =
+    nonEmptyString(col?.id) ??
+    nonEmptyString(col?.info?._postman_id) ??
+    nonEmptyString(meta?.collectionId);
+  const collectionId = rawCollectionId ? sanitizeLabel(rawCollectionId, redact) : null;
+  const rawEnvironmentName =
+    nonEmptyString(validated.environment?.name) ?? nonEmptyString(meta?.environmentName);
+  const environmentName = rawEnvironmentName ? sanitizeLabel(rawEnvironmentName, redact) : null;
 
-  const startedAtMs = parseOptionalEpochMs(validated.run.timings?.started);
-  const completedAtMs = parseOptionalEpochMs(validated.run.timings?.completed);
+  const startedAtMs =
+    parseOptionalEpochMs(validated.run.timings?.started) ?? parseOptionalEpochMs(meta?.started);
+  const completedAtMs =
+    parseOptionalEpochMs(validated.run.timings?.completed) ?? parseOptionalEpochMs(meta?.completed);
   const runDurationMs =
     startedAtMs !== null && completedAtMs !== null && completedAtMs >= startedAtMs
       ? completedAtMs - startedAtMs
-      : null;
+      : typeof meta?.duration === 'number' && Number.isFinite(meta.duration) && meta.duration >= 0
+        ? meta.duration
+        : null;
 
-  const rawFatalErr = validated.error ?? validated.run.error;
+  const rawFatalErr = validated.error ?? validated.run.error ?? validated.run.runError;
   let fatalRunError: string | undefined;
   if (typeof rawFatalErr === 'string' && rawFatalErr.trim()) {
     fatalRunError = formatSafeErrorSummary(rawFatalErr, redact);
@@ -74,7 +119,10 @@ export function adaptPostmanCliJsonReport(
     fatalRunError = formatSafeErrorSummary(msgText, redact);
   }
 
-  const folderLookup = buildCollectionFolderLookup(validated.collection);
+  const folderLookup = buildCollectionFolderLookup(validated.collection, redact);
+  const entryWarnings = createEntryWarningCollector();
+  let unrecognisedCount = 0;
+  let nativeStructureCount = 0;
   const executions: NormalizedExecution[] = [];
   let incompleteRecordCount = 0;
   let perRequestTimestampsCount = 0;
@@ -84,42 +132,46 @@ export function adaptPostmanCliJsonReport(
     const parsedExec = PostmanCliExecutionSchema.safeParse(validated.run.executions[i]);
     if (!parsedExec.success) {
       incompleteRecordCount += 1;
-      warnings.push(
+      unrecognisedCount += 1;
+      entryWarnings.add(
         `Execution entry #${String(i)} had invalid structure and was skipped (${parsedExec.error.issues[0]?.message ?? 'schema mismatch'}).`,
       );
       continue;
     }
 
     const exec = parsedExec.data;
-    const rawReq = exec.request ?? exec.item?.request;
-    const parsedUrl = normalizeUrlInput(rawReq?.url);
+    if (exec.requestExecuted) {
+      nativeStructureCount += 1;
+    }
+    const rawReq = exec.requestExecuted ?? exec.request ?? exec.item?.request;
+    const parsedUrl = normalizeUrlInput(rawReq?.url, { redact });
     const method = normalizeMethod(rawReq?.method);
 
-    const rawItemName = exec.item?.name;
+    const rawItemName = exec.item?.name ?? exec.requestExecuted?.name;
     const requestName =
       typeof rawItemName === 'string' && rawItemName.trim()
-        ? sanitizeDisplayText(rawItemName)
+        ? sanitizeLabel(rawItemName, redact)
         : '<unnamed request>';
 
-    const rawItemId = exec.item?.id ?? exec.id;
+    const rawItemId = exec.item?.id ?? exec.requestExecuted?.id ?? exec.id;
     const reportedMissingItemId = !(typeof rawItemId === 'string' && rawItemId.trim().length > 0);
     if (reportedMissingItemId) {
       missingItemIdCount += 1;
     }
 
     const inlineFolders = Array.isArray(exec.item?.folders)
-      ? exec.item.folders.map((f) => sanitizeDisplayText(f)).filter(Boolean)
+      ? exec.item.folders.map((f) => sanitizeLabel(f, redact)).filter(Boolean)
       : typeof exec.item?.folder === 'string' && exec.item.folder.trim()
         ? exec.item.folder
             .split('/')
-            .map((f) => sanitizeDisplayText(f))
+            .map((f) => sanitizeLabel(f, redact))
             .filter(Boolean)
         : undefined;
 
     const folderPath =
       inlineFolders ??
       (!reportedMissingItemId && rawItemId
-        ? folderLookup.byItemId.get(sanitizeDisplayText(rawItemId))
+        ? folderLookup.byItemId.get(sanitizeLabel(rawItemId, redact))
         : undefined) ??
       (rawItemName ? folderLookup.byItemName.get(requestName) : undefined) ??
       [];
@@ -128,10 +180,10 @@ export function adaptPostmanCliJsonReport(
     const endpointKey = buildEndpointKey(method, parsedUrl.host, parsedUrl.normalizedPath);
     const itemId =
       !reportedMissingItemId && rawItemId
-        ? sanitizeDisplayText(rawItemId)
+        ? sanitizeLabel(rawItemId, redact)
         : `synthetic::${folderLabel}::${requestName}::${endpointKey}`;
 
-    const iteration = exec.iteration ?? exec.cursor?.iteration ?? 0;
+    const iteration = exec.iteration ?? exec.iterationCount ?? exec.cursor?.iteration ?? 0;
     const cursorPosition = exec.cursor?.position ?? null;
 
     const statusCode =
@@ -140,7 +192,7 @@ export function adaptPostmanCliJsonReport(
         : null;
     const statusText =
       typeof exec.response?.status === 'string' && exec.response.status.trim()
-        ? sanitizeDisplayText(exec.response.status)
+        ? sanitizeLabel(exec.response.status, redact)
         : undefined;
 
     const rawTime = exec.response?.time ?? exec.response?.responseTime ?? exec.timings?.response;
@@ -168,18 +220,29 @@ export function adaptPostmanCliJsonReport(
         .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
         .join(': ');
       transportError = formatSafeErrorSummary(text || 'Transport error', redact);
+    } else {
+      const nativeError = pickNativeRequestError(exec.errors, Boolean(exec.response));
+      if (nativeError !== null) {
+        transportError = formatSafeErrorSummary(nativeError, redact);
+      }
     }
 
     if (statusCode === null && !transportError) {
       incompleteRecordCount += 1;
+      if (!parsedUrl.rawPathForAttribution && !exec.response) {
+        unrecognisedCount += 1;
+      }
     }
 
-    const failedAssertionCount = (exec.assertions ?? []).filter(
-      (a) => a.error !== undefined && a.error !== null,
-    ).length;
+    const failedAssertionCount =
+      (exec.assertions ?? []).filter((a) => a.error !== undefined && a.error !== null).length +
+      (exec.tests ?? []).filter(
+        (t) => t.status === 'failed' || (t.error !== undefined && t.error !== null),
+      ).length;
 
     const normalized: NormalizedExecution = {
-      executionIndex: i,
+      executionIndex: executions.length,
+      sourceIndex: i,
       iteration,
       cursorPosition,
       itemId,
@@ -210,6 +273,21 @@ export function adaptPostmanCliJsonReport(
     }
 
     executions.push(normalized);
+  }
+
+  warnings.push(...entryWarnings.toWarnings());
+  checkRecognisedEntries({
+    formatLabel: 'Postman CLI JSON',
+    entryLabel: 'run.executions entries',
+    totalEntries: validated.run.executions.length,
+    unrecognisedEntries: unrecognisedCount,
+    hint: 'Ensure the report was generated with "postman collection run -r json".',
+    warnings,
+  });
+  if (nativeStructureCount > 0 && executions.every((e) => e.folderPath.length === 0)) {
+    warnings.push(
+      'Postman CLI native JSON reports do not include the collection folder tree, so folder attribution is unavailable. Re-run with "--reporter-json-structure newman" to keep folders.',
+    );
   }
 
   if (missingItemIdCount > 0) {

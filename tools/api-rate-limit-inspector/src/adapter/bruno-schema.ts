@@ -13,14 +13,37 @@ const BrunoAssertionSchema = z.object({
   error: z.unknown().nullish(),
 });
 
+/**
+ * Bruno writes a numeric HTTP status for completed requests and the strings "error" / "skipped"
+ * for requests that failed before a response arrived or were not sent at all.
+ */
+const BrunoStatusSchema = z.union([z.number(), z.string()]);
+
+const BrunoHeadersSchema = z.union([
+  z.record(z.string(), BrunoHeaderValueSchema.nullish()),
+  z.array(
+    z.object({
+      name: z.string().nullish(),
+      key: z.string().nullish(),
+      value: z.union([z.string(), z.number(), z.boolean()]).nullish(),
+    }),
+  ),
+]);
+
 export const BrunoResultEntrySchema = z.object({
   type: z.string().nullish(),
   name: z.string().nullish(),
   filename: z.string().nullish(),
   pathname: z.string().nullish(),
+  path: z.string().nullish(),
+  /** Documented "bru run --reporter-json" shape: { test: { filename } } and "suitename". */
+  test: z.object({ filename: z.string().nullish() }).nullish(),
+  suitename: z.string().nullish(),
+  /** Per-request wall time in seconds. */
+  runtime: z.number().nullish(),
   method: z.string().nullish(),
   url: z.string().nullish(),
-  status: z.number().int().min(0).max(599).nullish(),
+  status: BrunoStatusSchema.nullish(),
   statusText: z.string().nullish(),
   responseTime: z.number().nullish(),
   request: z
@@ -31,9 +54,9 @@ export const BrunoResultEntrySchema = z.object({
     .nullish(),
   response: z
     .object({
-      status: z.number().int().min(0).max(599).nullish(),
+      status: BrunoStatusSchema.nullish(),
       statusText: z.string().nullish(),
-      headers: z.record(z.string(), BrunoHeaderValueSchema.nullish()).nullish(),
+      headers: BrunoHeadersSchema.nullish(),
       responseTime: z.number().nullish(),
     })
     .nullish(),
@@ -45,7 +68,9 @@ export const BrunoResultEntrySchema = z.object({
 
 export const BrunoSummarySchema = z.object({
   totalRequests: z.number().nullish(),
+  passedRequests: z.number().nullish(),
   failedRequests: z.number().nullish(),
+  skippedRequests: z.number().nullish(),
   runDurationMs: z.number().nullish(),
 });
 

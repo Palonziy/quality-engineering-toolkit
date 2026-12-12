@@ -2,7 +2,22 @@ import type { AnalysisReport } from '../domain/types.js';
 
 export interface HtmlRenderOptions {
   liveMode?: boolean;
+  /**
+   * Content-Security-Policy nonce added to the inline `<style>` and `<script>` elements, so
+   * the live server can send a policy without `'unsafe-inline'`.
+   */
+  nonce?: string;
 }
+
+/** Rows the test explorer adds to the page at a time; more are appended on request. */
+export const HTML_EXPLORER_PAGE_SIZE = 200;
+
+const DERIVED_TEST_LISTS = [
+  'flakyTests',
+  'failedTests',
+  'interruptedTests',
+  'inconclusiveTests',
+] as const;
 
 function escapeHtmlText(value: string): string {
   return value
@@ -13,13 +28,23 @@ function escapeHtmlText(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * Serializes a report for embedding in the dashboard. The per-outcome lists repeat entries of
+ * `tests`, so they are written as `null` and rebuilt by the page (same order, same content)
+ * before anything reads them or the JSON is downloaded.
+ */
 export function serializeReportForHtmlScript(report: AnalysisReport): string {
-  return JSON.stringify(report)
+  const compact: Record<string, unknown> = { ...report };
+  for (const key of DERIVED_TEST_LISTS) {
+    compact[key] = null;
+  }
+  return JSON.stringify(compact)
     .replace(/&/g, '\\u0026')
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
+    .replace(/\u2029/g, '\\u2029')
+    .replace(/##\[/g, '#\\u0023[');
 }
 
 const REPORT_CSS = `
@@ -734,6 +759,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   overflow-wrap: anywhere;
 }
 
+.explorer-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 4px 0;
+}
+
+.noscript-note {
+  padding: 16px;
+  font-family: sans-serif;
+}
+
 .empty-state {
   text-align: center;
   padding: 32px 16px;
@@ -749,8 +787,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 
 const CLIENT_SCRIPT = `
 (function () {
+  var PAGE_SIZE = ${String(HTML_EXPLORER_PAGE_SIZE)};
+
+  // The embedded report omits the per-outcome lists (they repeat entries of "tests").
+  function hydrateReport(report) {
+    var lists = { flakyTests: 'flaky', failedTests: 'failed', interruptedTests: 'interrupted', inconclusiveTests: 'inconclusive' };
+    Object.keys(lists).forEach(function (key) {
+      if (!Array.isArray(report[key])) {
+        report[key] = report.tests.filter(function (tc) { return tc.outcome === lists[key]; });
+      }
+    });
+    return report;
+  }
+
   var state = {
-    report: window.__PW_FLAKE_REPORT__,
+    report: hydrateReport(window.__PW_FLAKE_REPORT__),
+    rowLimit: PAGE_SIZE,
+    filterKey: '',
     outcomeFilter: 'all',
     projectFilter: 'all',
     signatureFilter: null,
@@ -1271,6 +1324,15 @@ const CLIENT_SCRIPT = `
       filtered = filtered.slice().sort(function (a, b) { return b.attemptCount - a.attemptCount || b.totalDurationMs - a.totalDurationMs; });
     }
 
+    // Rendering every row of a large report makes each keystroke rebuild tens of thousands
+    // of nodes, so rows are added one page at a time. Changing a filter starts again at one page.
+    var filterKey = JSON.stringify([state.outcomeFilter, state.projectFilter, state.signatureFilter, q, state.sortBy]);
+    if (filterKey !== state.filterKey) {
+      state.filterKey = filterKey;
+      state.rowLimit = PAGE_SIZE;
+    }
+    var shownCount = Math.min(filtered.length, state.rowLimit);
+
     if (filtered.length === 0) {
       explorer.appendChild(el('div', 'empty-state', 'No tests match the current search or filter criteria.'));
     } else {
@@ -1285,7 +1347,7 @@ const CLIENT_SCRIPT = `
       table.appendChild(thead);
 
       var tbody = el('tbody', '');
-      for (var idx = 0; idx < filtered.length; idx++) {
+      for (var idx = 0; idx < shownCount; idx++) {
         (function (tc) {
           var tr = el('tr', 'test-row');
           var tdOutcome = el('td', '');
@@ -1370,6 +1432,21 @@ const CLIENT_SCRIPT = `
       table.appendChild(tbody);
       wrap.appendChild(table);
       explorer.appendChild(wrap);
+
+      if (filtered.length > shownCount) {
+        var pager = el('div', 'explorer-pager');
+        pager.appendChild(el('span', 'panel-subtitle', 'Showing ' + shownCount + ' of ' + filtered.length + ' matching tests'));
+        var remaining = filtered.length - shownCount;
+        var moreBtn = el('button', 'btn', 'Show ' + Math.min(PAGE_SIZE, remaining) + ' more');
+        moreBtn.type = 'button';
+        moreBtn.id = 'pw-show-more';
+        moreBtn.addEventListener('click', function () {
+          state.rowLimit += PAGE_SIZE;
+          render();
+        });
+        pager.appendChild(moreBtn);
+        explorer.appendChild(pager);
+      }
     }
 
     shell.appendChild(explorer);
@@ -1387,7 +1464,7 @@ const CLIENT_SCRIPT = `
     });
     es.addEventListener('report-updated', function (ev) {
       try {
-        state.report = JSON.parse(ev.data);
+        state.report = hydrateReport(JSON.parse(ev.data));
         state.liveStatus = 'connected';
         render();
       } catch (_e) {}
@@ -1408,6 +1485,10 @@ export function renderHtmlReport(report: AnalysisReport, options: HtmlRenderOpti
   const safeTitle = escapeHtmlText(`Playwright Flake Analyzer — ${report.input.fileName}`);
   const serializedReport = serializeReportForHtmlScript(report);
   const liveFlag = options.liveMode ? 'true' : 'false';
+  const nonceAttr =
+    options.nonce !== undefined && /^[A-Za-z0-9+/=_-]+$/.test(options.nonce)
+      ? ` nonce="${options.nonce}"`
+      : '';
   const { metrics } = report;
 
   return `<!DOCTYPE html>
@@ -1416,7 +1497,7 @@ export function renderHtmlReport(report: AnalysisReport, options: HtmlRenderOpti
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${safeTitle}</title>
-  <style>${REPORT_CSS}</style>
+  <style${nonceAttr}>${REPORT_CSS}</style>
 </head>
 <body>
   <div id="app">
@@ -1428,13 +1509,13 @@ export function renderHtmlReport(report: AnalysisReport, options: HtmlRenderOpti
     </main>
   </div>
   <noscript>
-    <p style="padding:16px;font-family:sans-serif;">Enable JavaScript to inspect the interactive charts, search filters, and attempt timelines.</p>
+    <p class="noscript-note">Enable JavaScript to inspect the interactive charts, search filters, and attempt timelines.</p>
   </noscript>
-  <script>
+  <script${nonceAttr}>
     window.__PW_FLAKE_LIVE__ = ${liveFlag};
     window.__PW_FLAKE_REPORT__ = ${serializedReport};
   </script>
-  <script>${CLIENT_SCRIPT}</script>
+  <script${nonceAttr}>${CLIENT_SCRIPT}</script>
 </body>
 </html>
 `;

@@ -11,7 +11,13 @@ export const SENSITIVE_HEADER_NAMES = new Set([
   'x-amz-security-token',
 ]);
 
-const URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^@/\s"']+@/g;
+// Anchored on the literal "://" so a long run of scheme-like characters cannot trigger
+// quadratic backtracking (the previous pattern rescanned the run from every start offset).
+const URL_USERINFO_REGEX = /(:\/\/)[^@/\s"']{1,512}@/g;
+
+/** Upper bound of text handed to the pattern-based redactor. */
+export const MAX_REDACTION_INPUT_CHARS = 16384;
+const MIN_MASKABLE_SECRET_LENGTH = 4;
 const SENSITIVE_QUERY_PARAM_REGEX =
   /([?&](?:access_token|refresh_token|id_token|api_key|apikey|x-api-key|x-auth-token|client_secret|auth_token|session_id|token|secret|password|passwd|auth|key|signature|sig|x-amz-signature|x-amz-security-token)=)[^&\s#"']*/gi;
 const BEARER_OR_BASIC_REGEX = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9\-._~+/]+=*/gi;
@@ -112,8 +118,11 @@ export function sanitizeDisplayText(input: string): string {
     .trim();
 }
 
-export function redactSensitiveText(input: string): string {
-  let out = input;
+export function redactSensitiveText(rawInput: string): string {
+  let out =
+    rawInput.length > MAX_REDACTION_INPUT_CHARS
+      ? rawInput.slice(0, MAX_REDACTION_INPUT_CHARS)
+      : rawInput;
   out = out.replace(URL_USERINFO_REGEX, '$1[REDACTED]@');
   out = out.replace(SENSITIVE_QUERY_PARAM_REGEX, '$1[REDACTED]');
   out = out.replace(BEARER_OR_BASIC_REGEX, '$1 [REDACTED]');
@@ -125,15 +134,61 @@ export function redactSensitiveText(input: string): string {
   return out;
 }
 
+function secretVariants(secret: string): string[] {
+  const variants = new Set<string>([secret]);
+  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+  variants.add(jsonEscaped);
+  try {
+    const uri = encodeURIComponent(secret);
+    variants.add(uri);
+    variants.add(uri.replace(/%20/g, '+'));
+  } catch {
+    // Lone surrogates cannot be URI-encoded; the raw form is still masked.
+  }
+  const b64 = Buffer.from(secret, 'utf8').toString('base64');
+  variants.add(b64);
+  variants.add(b64.replace(/=+$/, ''));
+  variants.add(b64.replace(/=+$/, '').replaceAll('+', '-').replaceAll('/', '_'));
+  return Array.from(variants).filter((v) => v.trim().length >= MIN_MASKABLE_SECRET_LENGTH);
+}
+
+/**
+ * Replaces every occurrence of the given secret values, including their JSON-escaped,
+ * URL-encoded, form-encoded and base64 forms. Values shorter than 4 characters are not
+ * masked because they would match unrelated text.
+ */
 export function maskSecretValues(input: string, secrets: ReadonlyArray<string>): string {
   let out = input;
-  const uniqueNonEmpty = Array.from(new Set(secrets.filter((s) => s.trim().length >= 4))).sort(
-    (a, b) => b.length - a.length,
-  );
-  for (const secret of uniqueNonEmpty) {
-    out = out.split(secret).join('[REDACTED]');
+  const all = new Set<string>();
+  for (const secret of secrets) {
+    if (typeof secret !== 'string' || secret.trim().length < MIN_MASKABLE_SECRET_LENGTH) {
+      continue;
+    }
+    for (const variant of secretVariants(secret)) {
+      all.add(variant);
+    }
+  }
+  const ordered = Array.from(all).sort((a, b) => b.length - a.length);
+  for (const secret of ordered) {
+    if (out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
   }
   return out;
+}
+
+function boundRedactionInput(text: string): string {
+  if (text.length <= MAX_REDACTION_INPUT_CHARS) {
+    return text;
+  }
+  // Drop the trailing partial token so a credential cut in half by the bound can never
+  // survive pattern redaction.
+  let cut = MAX_REDACTION_INPUT_CHARS;
+  const floor = Math.max(0, cut - 1024);
+  while (cut > floor && !/\s/.test(text[cut - 1] ?? ' ')) {
+    cut -= 1;
+  }
+  return text.slice(0, cut);
 }
 
 export function formatSafeSummary(
@@ -142,12 +197,74 @@ export function formatSafeSummary(
   secretValues: ReadonlyArray<string> = [],
   maxLength = 220,
 ): string {
-  let out = sanitizeDisplayText(rawText);
+  // Known secret values are masked on the full text (linear), then the text is bounded
+  // before any regular expression runs, so response-controlled input cannot stall the CLI.
+  const masked = redact ? maskSecretValues(rawText, secretValues) : rawText;
+  let out = sanitizeDisplayText(boundRedactionInput(masked));
   if (redact) {
     out = maskSecretValues(redactSensitiveText(out), secretValues);
   }
   if (out.length > maxLength) {
     return `${out.slice(0, maxLength)}...`;
+  }
+  return out;
+}
+
+const MAX_REDACTED_STRING_CHARS = 2048;
+
+/**
+ * Deep-copies a value extracted from a response for inclusion in a report: every string is
+ * masked for known secrets (and their encoded forms) and recognisable credential patterns.
+ * Types and structure are preserved.
+ */
+export function redactStructuredValue(
+  value: unknown,
+  secretValues: ReadonlyArray<string>,
+  depth = 0,
+): unknown {
+  if (typeof value === 'string') {
+    const masked = maskSecretValues(value, secretValues);
+    const bounded =
+      masked.length > MAX_REDACTED_STRING_CHARS
+        ? `${masked.slice(0, MAX_REDACTED_STRING_CHARS)}...`
+        : masked;
+    return maskSecretValues(redactSensitiveText(bounded), secretValues);
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (depth >= 12) {
+    return '[TRUNCATED]';
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 200).map((item) => redactStructuredValue(item, secretValues, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[maskSecretValues(k, secretValues)] = SENSITIVE_KEY_NAME.test(k)
+      ? '[REDACTED]'
+      : redactStructuredValue(v, secretValues, depth + 1);
+  }
+  return out;
+}
+
+const SENSITIVE_KEY_NAME =
+  /(?:pass(?:word|wd)?|secret|token|api[-_]?key|authorization|credential|cookie|session[-_]?id|private[-_]?key|signature)/i;
+
+/**
+ * Prepares `extract`-ed values for a report. A value stored under a credential-like name
+ * (token, secret, password, ...) is replaced entirely: an opaque token cannot be recognised
+ * by its shape. Everything else is masked for known secrets and credential patterns.
+ */
+export function redactExtractedValues(
+  extracted: Record<string, unknown>,
+  secretValues: ReadonlyArray<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(extracted)) {
+    out[key] = SENSITIVE_KEY_NAME.test(key)
+      ? '[REDACTED]'
+      : redactStructuredValue(value, secretValues);
   }
   return out;
 }

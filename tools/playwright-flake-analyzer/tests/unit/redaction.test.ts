@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_RAW_TEXT_LENGTH,
+  formatDescriptiveText,
   formatErrorSummary,
   redactSensitiveText,
   sanitizeDisplayText,
   sanitizeText,
+  truncateCodeUnits,
 } from '../../src/domain/redaction.js';
 
 describe('sanitizeText & redactSensitiveText', () => {
@@ -55,5 +58,107 @@ describe('sanitizeText & redactSensitiveText', () => {
 
     const unredactedSummary = formatErrorSummary('Bearer secret123', false);
     expect(unredactedSummary).toBe('Bearer secret123');
+  });
+
+  it('redacts secrets behind prefixed keys, headers, cookies and common provider token formats', () => {
+    const cases: Array<[input: string, leaked: string]> = [
+      ['DB_PASSWORD=hunter2hunter2 next', 'hunter2hunter2'],
+      ['AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'wJalrXUtnFEMI'],
+      ['MY_API_KEY=abcd1234efgh', 'abcd1234efgh'],
+      ['GITHUB_TOKEN=ghs_abcdefghijklmnopqrstuvwxyz0123456789', 'ghs_abcdefghij'],
+      ['{"token":"abc123def456"}', 'abc123def456'],
+      ['Authorization: abcdef0123456789rawtoken', 'abcdef0123456789rawtoken'],
+      ['Cookie: session=abc123; theme=dark trailing', 'abc123'],
+      ['set-cookie: sid=s%3Aabc.def; Path=/; HttpOnly', 's%3Aabc.def'],
+      ['x-api-key: 12345abcdef', '12345abcdef'],
+      ['pwd=hunter2', 'hunter2'],
+      ['leaked glpat-ABCDEFGHIJKLMNOPQRST in log', 'glpat-ABCDEFGHIJKLMNOPQRST'],
+      ['leaked sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD', 'sk-proj-abcdefghij'],
+      ['leaked AIzaSyA1234567890abcdefghijklmnopqrstuvw', 'AIzaSyA1234567890'],
+      [
+        `leaked ${['sk', 'test', '4eC39HqLyjWDarjtT1zdp7dc'].join('_')}`,
+        ['sk', 'test', '4eC39HqLyjWDarjtT1zdp7dc'].join('_'),
+      ],
+      ['leaked ghs_abcdefghijklmnopqrstuvwxyz0123456789', 'ghs_abcdefghij'],
+      [
+        '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+        'MIIEowIBAAKCAQEA',
+      ],
+    ];
+    for (const [input, leaked] of cases) {
+      const redacted = redactSensitiveText(input);
+      expect(redacted, input).not.toContain(leaked);
+      expect(redacted, input).toContain('[REDACTED');
+    }
+    expect(redactSensitiveText('Cookie: session=abc123; theme=dark trailing')).toBe(
+      'Cookie: [REDACTED] trailing',
+    );
+    expect(redactSensitiveText('password: "abc\\"def" tail')).toBe('password: "[REDACTED]" tail');
+  });
+
+  it('leaves ordinary prose that merely mentions auth words untouched', () => {
+    for (const prose of [
+      'expected token to be visible',
+      'Basic authentication failed',
+      'Token expired yesterday',
+      'Bearer token is missing',
+      'passwordless login failed',
+      'tokens=5 and secretary=bob',
+      'locator("input[name=password]") expected value: "hunter2"',
+      'Expected: "secret" Received: "public"',
+    ]) {
+      expect(redactSensitiveText(prose)).toBe(prose);
+    }
+  });
+
+  it('completes on inputs that caused catastrophic regex backtracking', () => {
+    // On 0.1.1 the first input alone (a 60-byte error message) did not finish within minutes
+    // and the second took over a minute. Every pattern is linear now, so the whole batch takes
+    // milliseconds; the ceiling is three orders of magnitude above that.
+    const pathological = [
+      `password="${'\\'.repeat(50)}`,
+      `password="${'\\'.repeat(5_000)}`,
+      'a.'.repeat(300_000),
+      'x://'.repeat(100_000),
+      `http://${'a:'.repeat(100_000)}`,
+      'eyJ'.repeat(100_000),
+      `Bearer ${' '.repeat(100_000)}`,
+      'password='.repeat(50_000),
+      `${'secret-'.repeat(50_000)}=`,
+      `token:"${'\\"'.repeat(50_000)}`,
+      `Cookie: ${'a;'.repeat(100_000)}`,
+      '-----BEGIN PRIVATE KEY-----'.repeat(20_000),
+      'sk-'.repeat(100_000),
+      'a@'.repeat(100_000),
+    ];
+    const startedAt = performance.now();
+    for (const input of pathological) {
+      expect(formatErrorSummary(input, true).length).toBeLessThanOrEqual(300);
+      expect(formatDescriptiveText(input, true).length).toBeLessThanOrEqual(MAX_RAW_TEXT_LENGTH);
+      // The exported primitive has no length cap of its own and must stay linear as well.
+      expect(typeof redactSensitiveText(input)).toBe('string');
+    }
+    expect(performance.now() - startedAt).toBeLessThan(20_000);
+  }, 60_000);
+
+  it('bounds the text it scans and never keeps a secret cut off by that bound', () => {
+    // A secret that starts inside the scanned window and continues past it.
+    const secret = `ghp_${'A1b2'.repeat(60)}`;
+    const raw = `${'word '.repeat(405)}token=${secret}`;
+    const described = formatDescriptiveText(raw, true);
+    expect(described).not.toContain('ghp_');
+    expect(described.length).toBeLessThanOrEqual(2_048);
+
+    // Text beyond the raw cap is never looked at, so it cannot appear in the output.
+    const beyondCap = `${'y'.repeat(MAX_RAW_TEXT_LENGTH)}TAIL_MARKER`;
+    expect(formatDescriptiveText(beyondCap, false)).not.toContain('TAIL_MARKER');
+  });
+
+  it('never splits a surrogate pair when truncating', () => {
+    const summary = formatErrorSummary(`${'x'.repeat(296)}\u{1F600}\u{1F600}\u{1F600}`, true);
+    expect(summary).toBe(`${'x'.repeat(296)}...`);
+    expect(() => encodeURIComponent(summary)).not.toThrow();
+    expect(truncateCodeUnits('ab\u{1F600}', 3)).toBe('ab');
+    expect(truncateCodeUnits('ab\u{1F600}', 4)).toBe('ab\u{1F600}');
   });
 });

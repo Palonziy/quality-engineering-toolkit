@@ -19,9 +19,48 @@ import {
   compareCodeUnits,
   identifySlowestTests,
 } from './metrics.js';
+import { derivePathPrefix, normalizePathPrefix } from './path-prefix.js';
 import { evaluateQualityGate } from './quality-gate.js';
 
-export const TOOL_VERSION = '0.1.1';
+export const TOOL_VERSION = '0.1.2';
+
+/**
+ * Maps a logical outcome to the status Playwright itself reports for the test
+ * (`expected`, `unexpected`, `flaky`, `skipped`). `null` means "no comparable status".
+ */
+function expectedPlaywrightStatus(test: AnalyzedTestCase): string | null {
+  switch (test.outcome) {
+    case 'passed':
+    case 'expected_failure':
+      return 'expected';
+    case 'failed':
+      return 'unexpected';
+    case 'flaky':
+      return 'flaky';
+    case 'skipped':
+    case 'interrupted':
+      return 'skipped';
+    case 'inconclusive':
+      return null;
+  }
+}
+
+const KNOWN_PLAYWRIGHT_STATUSES = new Set(['expected', 'unexpected', 'flaky', 'skipped']);
+
+function countPlaywrightStatusMismatches(tests: AnalyzedTestCase[]): number {
+  let mismatches = 0;
+  for (const test of tests) {
+    const reported = test.reportedStatus;
+    if (reported === undefined || !KNOWN_PLAYWRIGHT_STATUSES.has(reported)) {
+      continue;
+    }
+    const expected = expectedPlaywrightStatus(test);
+    if (expected !== null && expected !== reported) {
+      mismatches += 1;
+    }
+  }
+  return mismatches;
+}
 
 function sortTestsDeterministically(tests: AnalyzedTestCase[]): AnalyzedTestCase[] {
   return [...tests].sort((a, b) => {
@@ -97,10 +136,18 @@ export function analyzeNormalizedReport(
       analyzedTests,
       options.baselineData,
       options.baselineSource ?? 'baseline.json',
+      { rootDir: normalized.rootDir ?? null },
     );
   }
 
-  const qualityGate = evaluateQualityGate(metrics, options.qualityGate, baseline);
+  const qualityGate = evaluateQualityGate(metrics, options.qualityGate, baseline, {
+    globalErrorCount: normalized.globalErrorSummaries.length,
+  });
+
+  const pathPrefix =
+    options.pathPrefix !== undefined
+      ? normalizePathPrefix(options.pathPrefix)
+      : derivePathPrefix(normalized.rootDir, options.workspaceDir);
 
   const warnings: string[] = [...normalized.adapterWarnings];
   if (analyzedTests.length === 0) {
@@ -125,6 +172,12 @@ export function analyzeNormalizedReport(
       `${String(metrics.inconclusiveTests)} test(s) could not be classified conclusively due to incomplete or unrecognized data.`,
     );
   }
+  const statusMismatches = countPlaywrightStatusMismatches(analyzedTests);
+  if (statusMismatches > 0) {
+    warnings.push(
+      `${String(statusMismatches)} test(s) were classified differently from the status Playwright recorded for them; compare "outcome" with "reportedStatus" in the JSON output.`,
+    );
+  }
 
   const report: AnalysisReport = {
     schemaVersion: REPORT_SCHEMA_VERSION,
@@ -139,6 +192,7 @@ export function analyzeNormalizedReport(
       globalErrorCount: normalized.globalErrorSummaries.length,
       globalErrors: normalized.globalErrorSummaries,
       redactionApplied: options.redact ?? true,
+      pathPrefix,
       filtersApplied: {
         projects: projectFilter,
         tags: tagFilter,

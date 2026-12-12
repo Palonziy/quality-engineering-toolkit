@@ -17,6 +17,10 @@ export interface ReconciliationResult {
 }
 
 function isUnknownOutcome(op: OperationRecord): boolean {
+  if (op.notSent) {
+    // Never released to the server: the outcome is known (not applied).
+    return false;
+  }
   return (
     op.classification === 'TIMEOUT' ||
     op.classification === 'TRANSPORT_ERROR' ||

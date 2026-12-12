@@ -1,9 +1,10 @@
-import { formatSafeErrorSummary, sanitizeDisplayText } from '../domain/redaction.js';
+import { formatSafeErrorSummary, sanitizeLabel } from '../domain/redaction.js';
 import type {
   NormalizedExecution,
   NormalizedExecutionReport,
   TimingPrecision,
 } from '../domain/types.js';
+import { checkRecognisedEntries, createEntryWarningCollector } from './adapter-diagnostics.js';
 import {
   buildCollectionFolderLookup,
   buildEndpointKey,
@@ -37,17 +38,17 @@ export function adaptNewmanJsonReport(
   const collectionInfo = validated.collection?.info;
   const collectionName =
     typeof collectionInfo?.name === 'string' && collectionInfo.name.trim()
-      ? sanitizeDisplayText(collectionInfo.name)
+      ? sanitizeLabel(collectionInfo.name, redact)
       : null;
   const collectionId =
     typeof collectionInfo?._postman_id === 'string' && collectionInfo._postman_id.trim()
-      ? sanitizeDisplayText(collectionInfo._postman_id)
+      ? sanitizeLabel(collectionInfo._postman_id, redact)
       : typeof collectionInfo?.id === 'string' && collectionInfo.id.trim()
-        ? sanitizeDisplayText(collectionInfo.id)
+        ? sanitizeLabel(collectionInfo.id, redact)
         : null;
   const environmentName =
     typeof validated.environment?.name === 'string' && validated.environment.name.trim()
-      ? sanitizeDisplayText(validated.environment.name)
+      ? sanitizeLabel(validated.environment.name, redact)
       : null;
 
   const startedAtMs = parseOptionalEpochMs(validated.run.timings?.started);
@@ -66,7 +67,9 @@ export function adaptNewmanJsonReport(
         )
       : undefined;
 
-  const folderLookup = buildCollectionFolderLookup(validated.collection);
+  const folderLookup = buildCollectionFolderLookup(validated.collection, redact);
+  const entryWarnings = createEntryWarningCollector();
+  let unrecognisedCount = 0;
   const executions: NormalizedExecution[] = [];
   let incompleteRecordCount = 0;
   let perRequestTimestampsCount = 0;
@@ -77,7 +80,8 @@ export function adaptNewmanJsonReport(
     const parsedExec = NewmanExecutionSchema.safeParse(rawExec);
     if (!parsedExec.success) {
       incompleteRecordCount += 1;
-      warnings.push(
+      unrecognisedCount += 1;
+      entryWarnings.add(
         `Execution entry #${String(i)} had invalid structure and was skipped (${parsedExec.error.issues[0]?.message ?? 'schema mismatch'}).`,
       );
       continue;
@@ -86,13 +90,13 @@ export function adaptNewmanJsonReport(
     const exec = parsedExec.data;
     const rawReq = exec.request ?? exec.item?.request;
     const rawUrl = rawReq?.url;
-    const parsedUrl = normalizeUrlInput(rawUrl);
+    const parsedUrl = normalizeUrlInput(rawUrl, { redact });
     const method = normalizeMethod(rawReq?.method);
 
     const rawItemName = exec.item?.name;
     const requestName =
       typeof rawItemName === 'string' && rawItemName.trim()
-        ? sanitizeDisplayText(rawItemName)
+        ? sanitizeLabel(rawItemName, redact)
         : '<unnamed request>';
 
     const rawItemId = exec.item?.id ?? exec.id;
@@ -103,7 +107,7 @@ export function adaptNewmanJsonReport(
 
     const folderPath =
       (!reportedMissingItemId && rawItemId
-        ? folderLookup.byItemId.get(sanitizeDisplayText(rawItemId))
+        ? folderLookup.byItemId.get(sanitizeLabel(rawItemId, redact))
         : undefined) ??
       (rawItemName ? folderLookup.byItemName.get(requestName) : undefined) ??
       [];
@@ -112,7 +116,7 @@ export function adaptNewmanJsonReport(
     const endpointKey = buildEndpointKey(method, parsedUrl.host, parsedUrl.normalizedPath);
     const itemId =
       !reportedMissingItemId && rawItemId
-        ? sanitizeDisplayText(rawItemId)
+        ? sanitizeLabel(rawItemId, redact)
         : `synthetic::${folderLabel}::${requestName}::${endpointKey}`;
 
     const iteration = exec.cursor?.iteration ?? 0;
@@ -124,7 +128,7 @@ export function adaptNewmanJsonReport(
         : null;
     const statusText =
       typeof exec.response?.status === 'string' && exec.response.status.trim()
-        ? sanitizeDisplayText(exec.response.status)
+        ? sanitizeLabel(exec.response.status, redact)
         : undefined;
 
     const responseTimeMs =
@@ -156,6 +160,9 @@ export function adaptNewmanJsonReport(
 
     if (statusCode === null && !transportError) {
       incompleteRecordCount += 1;
+      if (!parsedUrl.rawPathForAttribution && !exec.response) {
+        unrecognisedCount += 1;
+      }
     }
 
     const failedAssertionCount = (exec.assertions ?? []).filter(
@@ -163,7 +170,8 @@ export function adaptNewmanJsonReport(
     ).length;
 
     const normalized: NormalizedExecution = {
-      executionIndex: i,
+      executionIndex: executions.length,
+      sourceIndex: i,
       iteration,
       cursorPosition,
       itemId,
@@ -195,6 +203,16 @@ export function adaptNewmanJsonReport(
 
     executions.push(normalized);
   }
+
+  warnings.push(...entryWarnings.toWarnings());
+  checkRecognisedEntries({
+    formatLabel: 'Newman JSON',
+    entryLabel: 'run.executions entries',
+    totalEntries: validated.run.executions.length,
+    unrecognisedEntries: unrecognisedCount,
+    hint: 'Ensure the report was generated using "newman run -r json" or "postman collection run -r json --reporter-json-structure newman".',
+    warnings,
+  });
 
   if (missingItemIdCount > 0) {
     warnings.push(
